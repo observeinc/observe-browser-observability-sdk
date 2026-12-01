@@ -930,7 +930,8 @@ function _endVisit(reason) {
     try {
         v.span.setAttribute(ATTR_PAGE_VIEW_VISIBLE_DURATION, v.visibleMs / 1000);
         v.span.setAttribute(ATTR_PAGE_VIEW_END_REASON, reason);
-        v.span.end(now);
+        // Default end time: the same OTel clock as page_view, so the visit never ends before it.
+        v.span.end();
     } catch (_) {}
 }
 
@@ -1341,11 +1342,12 @@ if (cfg.traces && cfg.trace_mode === 'unified') {
         window.addEventListener('pagehide', () => {
             _isUnloading = true;
             if (_failsafeTimer) { clearTimeout(_failsafeTimer); _failsafeTimer = null; }
-            _endVisit('pagehide');
             if (!_pageViewEnded) {
                 _pageViewEnded = true;
                 try { _pageViewSpan.end(); } catch (_) {}
             }
+            // After page_view, so the visit ends at or after it.
+            _endVisit('pagehide');
             _openSpans.forEach(s => { try { s.end(); } catch (_) {} });
             _openSpans.clear();
             _flushSignals();

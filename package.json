@@ -1,6 +1,6 @@
 {
   "name": "@observe/browser-rum",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Observe Browser RUM - OpenTelemetry-based real user monitoring for web applications",
   "main": "./dist/observe-brum.js",
   "files": [
