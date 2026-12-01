@@ -32,3 +32,4 @@ generated
 
 .env
 !.env.example
+dist-release/
