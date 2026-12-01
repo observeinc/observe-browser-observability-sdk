@@ -1,26 +1,31 @@
-# Runs the unit and functional tests on every pull request that targets main.
+# Runs the unit and functional tests on every pull request that targets main,
+# and on every push to main. The push run catches direct pushes and breakage
+# after a merge.
 name: Test
 
 on:
   pull_request:
+    branches: [main]
+  push:
     branches: [main]
 
 permissions:
   contents: read
 
 # A new push to the same pull request cancels the run that is still in progress.
+# Runs on main are not cancelled, so each commit on main gets a result.
 concurrency:
-  group: test-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit:
     name: Unit tests (Jest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: lts/*
           cache: npm
@@ -39,9 +44,9 @@ jobs:
     name: Functional tests (Go and headless Chrome)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: lts/*
           cache: npm

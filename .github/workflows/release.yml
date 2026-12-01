@@ -24,9 +24,9 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: lts/*
           cache: npm
@@ -56,8 +56,13 @@ jobs:
         run: ./build.sh
 
       # The bundle tests load dist/observe-brum.js, so they run after the build.
-      - name: Test
+      - name: Unit tests
         run: npm run test:unit
+
+      # Go and headless Chrome suite in Docker Compose. It rebuilds the bundle with
+      # the same version, so the published asset is the one these tests load.
+      - name: Functional tests
+        run: ./test.sh --functional
 
       - name: Publish release
         env:
