@@ -3,36 +3,30 @@
  */
 
 /**
- * Gzip transport (`_gzipFetchTransport` in src/brum.js) and the exporter
- * override point it relies on (`_mkOtlpExporter` setting `_delegate._transport`).
+ * Tests for `_wrapExportTransport` in src/brum.js. The wrapper sits on the OTel browser
+ * FetchTransport and adds gzip, the export check result and retryInMillis on the error.
  *
- * brum.js does not export `_gzipFetchTransport`. It is a single
- * self-executing bundle entry point, not a module with a public surface.
- * This file extracts the function's own source text out of src/brum.js and
- * runs it directly, so the test exercises the real compression logic rather
- * than a re-implementation of it. The test needs a real `CompressionStream`,
- * `fetch`, and `Response`. The project's default jsdom test environment does
- * not provide these (see setup.js's TextEncoder/TextDecoder polyfill for the
- * same reason). Node 18+ implements all three natively, so this file
- * overrides the test environment to plain Node instead of jsdom.
+ * brum.js is one self-executing bundle, so this file takes the source text of the function
+ * out of src/brum.js and runs it against the real browser build of OTLPTraceExporter.
+ * The tests use the Node environment, because jsdom has no CompressionStream or Response.
  */
 
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-const BRUM_SRC_PATH = path.join(__dirname, '../../src/brum.js');
-const BRUM_SRC = fs.readFileSync(BRUM_SRC_PATH, 'utf8');
+const BRUM_SRC = fs.readFileSync(path.join(__dirname, '../../src/brum.js'), 'utf8');
+// The package exports map selects the Node build, so the browser build loads by path.
+const { OTLPTraceExporter } = require(path.join(
+  __dirname, '../../node_modules/@opentelemetry/exporter-trace-otlp-http/dist/platform/browser/OTLPTraceExporter.cjs',
+));
 
-// Pulls a top-level `function <name>(...) { ... }` out of brum.js by counting
-// braces from its opening one. This is good enough for this one well-known
-// function. It is not a general JS parser.
+// This counts braces from the opening brace of the function to find its end.
+// It works for this one known function. It is not a general JS parser.
 function extractFunctionSource(src, name) {
   const marker = `function ${name}(`;
   const start = src.indexOf(marker);
-  if (start === -1) {
-    throw new Error(`${name} not found in brum.js. Check for a rename or removal.`);
-  }
+  if (start === -1) throw new Error(`${name} not found in brum.js. Check for a rename or removal.`);
   const braceStart = src.indexOf('{', start);
   let depth = 0;
   let end = braceStart;
@@ -46,91 +40,102 @@ function extractFunctionSource(src, name) {
   return src.slice(start, end);
 }
 
-// Builds a runnable `_gzipFetchTransport` from the extracted source, supplying
-// the two free variables the function closes over in brum.js itself.
-function loadGzipFetchTransport() {
-  const source = extractFunctionSource(BRUM_SRC, '_gzipFetchTransport');
+// The function uses three names from the outer scope. The factory supplies them.
+function loadWrap({ compress = true, unloading = false, note = () => {} } = {}) {
+  const source = extractFunctionSource(BRUM_SRC, '_wrapExportTransport');
   // eslint-disable-next-line no-new-func
-  const factory = new Function('_RETRYABLE_STATUS', '_isUnloading', `${source}\nreturn _gzipFetchTransport;`);
-  return factory(new Set([429, 502, 503, 504]), false);
+  const factory = new Function('cfg', '_isUnloading', '_noteExportOutcome', `${source}\nreturn _wrapExportTransport;`);
+  return factory({ compress }, unloading, note);
 }
 
-describe('_gzipFetchTransport round-trip', () => {
-  let originalFetch;
-
-  beforeEach(() => {
-    originalFetch = global.fetch;
-  });
-
-  afterEach(() => {
-    global.fetch = originalFetch;
-  });
-
-  test('compresses the body, sets Content-Encoding: gzip, and gunzips back to the original bytes', async () => {
-    const gzipFetchTransport = loadGzipFetchTransport();
-    const originalText = JSON.stringify({ resourceSpans: [{ resource: {}, scopeSpans: [] }] });
-    const originalBytes = new TextEncoder().encode(originalText);
-
-    let capturedUrl;
-    let capturedInit;
-    global.fetch = jest.fn((url, init) => {
-      capturedUrl = url;
-      capturedInit = init;
-      return Promise.resolve({ status: 200, headers: { get: () => null } });
-    });
-
-    const transport = gzipFetchTransport('http://localhost:4318/v1/traces', { 'Content-Type': 'application/json' });
-    const result = await transport.send(originalBytes, 30000);
-
-    expect(result.status).toBe('success');
-    expect(global.fetch).toHaveBeenCalledTimes(1);
-    expect(capturedUrl).toBe('http://localhost:4318/v1/traces');
-    expect(capturedInit.headers['Content-Encoding']).toBe('gzip');
-
-    const sentBytes = Buffer.from(capturedInit.body);
-    // A real gzip stream never equals its plaintext input for a payload this size.
-    expect(sentBytes.equals(Buffer.from(originalBytes))).toBe(false);
-
-    const decompressed = zlib.gunzipSync(sentBytes);
-    expect(decompressed.equals(Buffer.from(originalBytes))).toBe(true);
-    expect(JSON.parse(decompressed.toString('utf8'))).toEqual(JSON.parse(originalText));
-  });
-
-  test('reports a retryable result for a 503, without treating it as success', async () => {
-    const gzipFetchTransport = loadGzipFetchTransport();
-    global.fetch = jest.fn(() =>
-      Promise.resolve({ status: 503, headers: { get: (h) => (h === 'Retry-After' ? '2' : null) } })
-    );
-
-    const transport = gzipFetchTransport('http://localhost:4318/v1/traces', {});
-    const result = await transport.send(new TextEncoder().encode('{}'), 30000);
-
-    expect(result.status).toBe('retryable');
-    expect(result.retryInMillis).toBe(2000);
-  });
+const response = (status, headers = {}) => ({
+  status,
+  headers: { get: (h) => headers[h] ?? null },
+  body: null,
 });
 
-describe('_mkOtlpExporter gzip override point', () => {
-  // _mkOtlpExporter splices the gzip transport in at exp._delegate._transport.
-  // This locks that assumption against the real, installed SDK class: if a
-  // future SDK upgrade moves the transport elsewhere, this fails loudly
-  // instead of gzip silently going dead again (the original Bug 1).
-  test('OTLPTraceExporter stores its transport at _delegate._transport, and export() reaches it', async () => {
-    const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http');
-    const exp = new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces', headers: {} });
+// Exports one empty batch through a wrapped exporter and returns the export result.
+async function exportOnce(opts, exporterConfig = {}) {
+  const exp = new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces', headers: { Authorization: 'Bearer t' }, ...exporterConfig });
+  loadWrap(opts)(exp);
+  return new Promise((resolve) => exp.export([], resolve));
+}
 
-    expect(exp._delegate).toBeDefined();
-    expect(exp._delegate._transport).toBeDefined();
-    expect(typeof exp._delegate._transport.send).toBe('function');
+let originalFetch;
+beforeEach(() => { originalFetch = global.fetch; });
+afterEach(() => { global.fetch = originalFetch; });
 
-    const sendSpy = jest.fn().mockResolvedValue({ status: 'success' });
-    exp._delegate._transport = { send: sendSpy, shutdown: () => {} };
+describe('_wrapExportTransport', () => {
+  test('finds the OTel FetchTransport behind the retry layer', () => {
+    const exp = new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces' });
+    const core = exp._delegate._transport._transport;
+    expect(typeof core.send).toBe('function');
+    expect(typeof core._parameters.headers).toBe('function');
+    loadWrap()(exp);
+    // The retry layer is gone: RetryingExporter is the one retry layer.
+    expect(exp._delegate._transport._transport).toBeUndefined();
+  });
 
-    const result = await new Promise((resolve) => {
-      exp.export([], (r) => resolve(r));
-    });
-
-    expect(sendSpy).toHaveBeenCalledTimes(1);
+  test('gzips the body and adds Content-Encoding, keeping the other headers', async () => {
+    global.fetch = jest.fn(() => Promise.resolve(response(200)));
+    const result = await exportOnce();
     expect(result.code).toBe(0); // ExportResultCode.SUCCESS
+    const [url, init] = global.fetch.mock.calls[0];
+    expect(url).toBe('http://localhost:4318/v1/traces');
+    expect(init.headers['Content-Encoding']).toBe('gzip');
+    expect(init.headers['Content-Type']).toBe('application/json');
+    expect(init.headers.Authorization).toBe('Bearer t');
+    // Set by the OTel FetchTransport, which manages the keepalive allowance.
+    expect(init.keepalive).toBe(true);
+    const json = JSON.parse(zlib.gunzipSync(Buffer.from(init.body)).toString('utf8'));
+    expect(json).toHaveProperty('resourceSpans');
+  });
+
+  test('with compress false, or during unload, sends the body as it is', async () => {
+    for (const opts of [{ compress: false }, { unloading: true }]) {
+      global.fetch = jest.fn(() => Promise.resolve(response(200)));
+      await exportOnce(opts);
+      const init = global.fetch.mock.calls[0][1];
+      expect(init.headers['Content-Encoding']).toBeUndefined();
+      expect(JSON.parse(new TextDecoder().decode(init.body))).toHaveProperty('resourceSpans');
+    }
+  });
+
+  test('puts the Retry-After value on the error as retryInMillis', async () => {
+    global.fetch = jest.fn(() => Promise.resolve(response(503, { 'Retry-After': '2' })));
+    const result = await exportOnce();
+    expect(result.code).toBe(1); // ExportResultCode.FAILED
+    expect(result.error.retryInMillis).toBe(2000);
+  });
+
+  test('reports a network error as a network error, with the elapsed time', async () => {
+    const note = jest.fn();
+    global.fetch = jest.fn(() => Promise.reject(new TypeError('Failed to fetch')));
+    await exportOnce({ note });
+    expect(note).toHaveBeenCalledWith(true, expect.any(Number));
+    expect(note.mock.calls[0][1]).toBeLessThan(100);
+  });
+
+  test('does not report a network error during unload, when the browser cancels requests', async () => {
+    const note = jest.fn();
+    global.fetch = jest.fn(() => Promise.reject(new TypeError('Failed to fetch')));
+    await exportOnce({ note, unloading: true });
+    expect(note).not.toHaveBeenCalled();
+  });
+
+  test('reports an HTTP error status as no network error', async () => {
+    const note = jest.fn();
+    global.fetch = jest.fn(() => Promise.resolve(response(400)));
+    await exportOnce({ note });
+    expect(note).toHaveBeenCalledWith(false, expect.any(Number));
+  });
+
+  test('reports a timeout as no network error', async () => {
+    const note = jest.fn();
+    global.fetch = jest.fn((url, init) => new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    }));
+    await exportOnce({ note }, { timeoutMillis: 20 });
+    expect(note).toHaveBeenCalledWith(false, expect.any(Number));
   });
 });
