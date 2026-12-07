@@ -85,6 +85,7 @@ import { ResourceTimingInstrumentation } from '@opentelemetry/browser-instrument
 import {
     BRUM_SDK_NAME,
     BRUM_VERSION,
+    OTEL_SCHEMA_URL,
 } from './sdk-constants.js';
 
 // Replaced at build time by esbuild --define. false in prod, true in dev.
@@ -773,8 +774,6 @@ if (cfg.client_ip.enabled) {
     if (cached) _setClientAddress(cached);
 }
 
-// OTel semconv version this SDK aligns to. Carried as the OTLP resource schema_url.
-const OTEL_SCHEMA_URL = 'https://opentelemetry.io/schemas/1.43.0';
 
 // Traces and logs resource: SDK defaults, browser.* detector, then static attrs (win conflicts).
 const resource = defaultResource()
@@ -1778,6 +1777,31 @@ const _netInstrOptions = {
 // Unregister functions from registerInstrumentations, exposed to the test suite only.
 const _unregisterInstr = [];
 
+// Size and cache data from the Resource Timing entry of a resourceFetch span. The keys match
+// the upstream ResourceTimingInstrumentation events. A cross-origin resource without a
+// Timing-Allow-Origin header reports 0 for every size, so its cache state stays unknown.
+function _setResourceTimingAttrs(span, r) {
+    const num = (v) => (typeof v === 'number' && isFinite(v) ? v : undefined);
+    const transfer = num(r.transferSize);
+    const decoded  = num(r.decodedBodySize);
+    span.setAttributes({
+        'browser.resource_timing.initiator_type':    r.initiatorType || undefined,
+        'browser.resource_timing.transfer_size':     transfer,
+        'browser.resource_timing.encoded_body_size': num(r.encodedBodySize),
+        'browser.resource_timing.decoded_body_size': decoded,
+        // Chromium only: 'cache', 'navigational-prefetch', or '' for the network.
+        'browser.resource_timing.delivery_type':     typeof r.deliveryType === 'string' ? r.deliveryType : undefined,
+        // 0 means unknown (unsupported, or cross-origin without CORS).
+        [ATTR_HTTP_RESPONSE_STATUS_CODE]:            num(r.responseStatus) > 0 ? r.responseStatus : undefined,
+    });
+    // A local cache hit transfers nothing but has a body. Bytes on the wire mean no cache hit.
+    let cacheHit;
+    if (r.deliveryType === 'cache') cacheHit = true;
+    else if (transfer > 0) cacheHit = false;
+    else if (transfer === 0 && decoded > 0) cacheHit = true;
+    if (cacheHit !== undefined) span.setAttribute('browser.resource_timing.cache_hit', cacheHit);
+}
+
 // document-load starts every span as INTERNAL and has no option for the kind. documentFetch
 // and resourceFetch each record one HTTP request, so they start as CLIENT here. The kind
 // must be set at start, because the sampler and the span processors read it then.
@@ -1827,6 +1851,7 @@ if (cfg.traces) {
                                 span.setAttribute(ATTR_SERVER_ADDRESS, u.hostname);
                                 if (u.port) span.setAttribute(ATTR_SERVER_PORT, parseInt(u.port, 10));
                             } catch (_) {}
+                            _setResourceTimingAttrs(span, resource);
                         },
                     },
                 })],

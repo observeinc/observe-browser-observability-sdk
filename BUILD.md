@@ -37,7 +37,7 @@ The bundle format is IIFE, a self-running function that needs no module loader.
 
 ## Version Stamping
 
-The build stamps a version string into the bundle at build time, through the `__BRUM_VERSION__` esbuild define. The bundle reads this value and emits it as a resource attribute. The script resolves the version in this order: the `VERSION` environment variable, the version field in `package.json`, then a fallback of `0.0.1`. In development builds, the script appends a UTC timestamp to the version, for example `0.1.0-20260101T120000Z`.
+The build stamps a version string into the bundle at build time, through the `__BRUM_VERSION__` esbuild define. The bundle reads this value and emits it as a resource attribute. The script resolves the version in this order: the `VERSION` environment variable, the version field in `package.json`, then a fallback of `0.0.1`. In development builds, the script appends a UTC timestamp to the version, for example `0.1.0-20260101T120000Z`. The build also reads the installed `@opentelemetry/semantic-conventions` version and stamps it into the OTLP `schema_url` of each resource, for example `https://opentelemetry.io/schemas/1.45.0`. If you update the package, for example with `npm run deps:otel`, the next build uses the new schema version.
 
 ## Build Output
 

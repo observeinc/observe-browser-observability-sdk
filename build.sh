@@ -52,6 +52,13 @@ if [[ ! -d "$PKG_DIR/node_modules" ]]; then
     (cd "$PKG_DIR" && npm install --silent)
 fi
 
+# The OTLP schema_url follows the installed semantic conventions package, because the agent
+# takes its attribute names from that package. The package exports map hides package.json
+# from the bundle, so the build reads the version here.
+SEMCONV_VERSION="$(node -e "process.stdout.write(require('$ROOT/node_modules/@opentelemetry/semantic-conventions/package.json').version)")" \
+    || { echo "error: cannot read the @opentelemetry/semantic-conventions version" >&2; exit 1; }
+echo "  semconv:  $SEMCONV_VERSION"
+
 mkdir -p "$(dirname "$OUT")"
 
 ESBUILD_FLAGS=(
@@ -62,6 +69,7 @@ ESBUILD_FLAGS=(
     --target=es2020
     "--outfile=$OUT"
     "--define:__BRUM_VERSION__=\"$VERSION\""
+    "--define:__OTEL_SEMCONV_VERSION__=\"$SEMCONV_VERSION\""
 )
 if [[ "$DEV_MODE" == "true" ]]; then
     ESBUILD_FLAGS+=( --sourcemap "--define:__BRUM_DEV__=true" )
