@@ -2,9 +2,9 @@
 # release-dry-run.sh runs the steps of .github/workflows/release.yml in Docker,
 # without the publish step. Nothing is pushed or published.
 #
-# The container gets a clean copy of the repository files (tracked files plus
-# new files that git does not ignore), so local node_modules and dist do not
-# change the result. Uncommitted changes are included.
+# The container gets a clean copy of the repository files. The copy has the
+# tracked files and the new files that git does not ignore. So local
+# node_modules and dist do not change the result. Uncommitted changes are included.
 #
 # Usage:
 #   ./tools/release-dry-run.sh                 # node:lts, as in the workflow
@@ -23,6 +23,7 @@ OUT_DIR="$ROOT/dist-release"
 command -v docker >/dev/null || { echo "error: docker is not installed" >&2; exit 1; }
 docker info >/dev/null 2>&1 || { echo "error: the Docker daemon is not running" >&2; exit 1; }
 
+# If node is not installed on the host, sed reads the version from package.json.
 VERSION="$(node -p "require('./package.json').version" 2>/dev/null \
     || sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)"
 TAG="v$VERSION"

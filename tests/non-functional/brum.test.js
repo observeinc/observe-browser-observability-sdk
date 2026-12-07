@@ -1,7 +1,3 @@
-/**
- * Unit tests for BRUM configuration and initialization
- */
-
 describe('BRUM Configuration', () => {
   beforeEach(() => {
     delete window.OBSERVE_BRUM;

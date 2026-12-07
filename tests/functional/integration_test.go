@@ -1,7 +1,7 @@
-// Package functional runs observe-brum's dist bundle in a real (headless)
-// browser and validates the OTLP JSON it emits, end to end, against a mock
-// collector. Run via docker-compose (see docker-compose.functional-test.yml)
-// or locally with `go test ./...` given Go + a reachable Chrome instance.
+// Package functional runs the observe-brum dist bundle in a headless browser
+// and checks the OTLP JSON it sends to a mock collector.
+// Run it with docker-compose.yml in this folder.
+// You can also run `go test ./...` locally if Go and Chrome are installed.
 package functional
 
 import (
@@ -98,8 +98,8 @@ func assertTraces(t *testing.T, store *collector.Store) {
 		t.Fatal("expected a root span with browser.span_type \"page_view\", not found")
 	}
 
-	// W3C trace ID and span ID integrity: 32 hex characters for a trace ID,
-	// 16 hex characters for a span ID, never all-zero (the OTel "invalid" sentinel).
+	// W3C IDs: a trace ID has 32 hex characters and a span ID has 16.
+	// OTel treats an all-zero ID as invalid.
 	for _, sp := range spans {
 		if len(sp.TraceID) != 32 {
 			t.Errorf("span %q: traceId wrong length: %q (%d chars)", sp.Name, sp.TraceID, len(sp.TraceID))
@@ -116,8 +116,8 @@ func assertTraces(t *testing.T, store *collector.Store) {
 		if sp.EndNanos < sp.StartNanos {
 			t.Errorf("span %q: endTime (%d) before startTime (%d)", sp.Name, sp.EndNanos, sp.StartNanos)
 		}
-		// user_interactions defaults to trace: 'separate'. Spans in an interaction trace
-		// name the page_view trace instead (see assertUserInteraction).
+		// user_interactions defaults to trace: 'separate'. Spans in the interaction
+		// trace point to the page_view trace with page_view.trace_id instead.
 		if pv, ok := sp.Attrs["page_view.trace_id"]; ok {
 			if pv != root.TraceID {
 				t.Errorf("span %q: page_view.trace_id %v, want page_view trace %q", sp.Name, pv, root.TraceID)
@@ -127,13 +127,11 @@ func assertTraces(t *testing.T, store *collector.Store) {
 		}
 	}
 
-	// Resource attributes per OTel semconv are set once, and must be present on every batch.
 	assertResourceAttrs(t, root.ResourceAttrs)
 
-	// The fixture page loads over a real HTTP response, so page_view must carry
-	// its actual status via Navigation Timing's responseStatus, per OTel HTTP
-	// semconv, not a hardcoded value. A plain 200 load must also leave the span
-	// status UNSET (0): only a 5xx marks a SERVER span as an error.
+	// The fixture loads over real HTTP. page_view must get its status code from
+	// Navigation Timing responseStatus, not from a fixed value.
+	// Only a 5xx marks a SERVER span as an error, so a 200 load leaves the status UNSET (0).
 	statusCode, ok := root.Attrs["http.response.status_code"].(int64)
 	if !ok {
 		t.Error("page_view: missing http.response.status_code attribute")
@@ -144,7 +142,6 @@ func assertTraces(t *testing.T, store *collector.Store) {
 		t.Errorf("page_view: span status code = %d, want 0 (UNSET) for a 200 response", root.StatusCode)
 	}
 
-	// At least one CLIENT span is expected, from window.__test.fetchSomething().
 	foundFetch := false
 	for _, sp := range spans {
 		if sp.Kind == 3 { // SpanKind.CLIENT
@@ -158,11 +155,10 @@ func assertTraces(t *testing.T, store *collector.Store) {
 	assertUserInteraction(t, spans, root)
 }
 
-// assertUserInteraction checks the click on #click-target. The fixture enables
-// user_interactions with the default trace: 'separate'. page_view carries a pre-spun
-// user_interaction.trace_id, each click span is a root span in that trace and names
-// page_view, and the fetch in the handler is a child of a click span. The stock plugin
-// makes one span per click listener, so more than one click span can exist.
+// assertUserInteraction checks the click on #click-target with the default trace: 'separate'.
+// page_view holds a user_interaction.trace_id that the SDK creates in advance.
+// Each click span is a root span in that trace, and the fetch in the handler is its child.
+// The stock plugin makes one span per click listener, so there can be more than one click span.
 func assertUserInteraction(t *testing.T, spans []collector.Span, root *collector.Span) {
 	t.Helper()
 	uiTrace, _ := root.Attrs["user_interaction.trace_id"].(string)
@@ -209,7 +205,7 @@ func assertUserInteraction(t *testing.T, spans []collector.Span, root *collector
 		t.Error("expected a CLIENT span for the fetch in the click handler, found none")
 	}
 
-	// Time on page: one page_visit span per page view, a root span in the interaction trace.
+	// page_visit measures time on page. There is one per page view.
 	visits := 0
 	for _, sp := range spans {
 		if sp.Attrs["browser.span_type"] != "page_visit" {
@@ -268,17 +264,16 @@ func assertMetrics(t *testing.T, store *collector.Store) {
 		if _, ok := p.ResourceAttrs["service.namespace"]; ok {
 			t.Errorf("metric %q: resource service.namespace is present, want absent when unconfigured", p.MetricName)
 		}
-		// Required dimensions per src/brum.js CWV recording.
+		// src/brum.js sets these dimensions on each CWV data point.
 		for _, dim := range []string{"page", "rating", "navigation_type"} {
 			if _, ok := p.Attrs[dim]; !ok {
 				t.Errorf("metric %q: missing dimension %q", p.MetricName, dim)
 			}
 		}
 	}
-	// TTFB and FCP fire from PerformanceObserver early and reliably in headless
-	// Chrome. LCP, CLS, and INP finalize on hidden and are timing-sensitive, so this
-	// check does not hard-require every web.vitals.* name. It requires only that
-	// CWV reporting is wired up and produces at least one well-formed data point.
+	// TTFB and FCP fire early and reliably in headless Chrome.
+	// LCP, CLS and INP finalise when the page hides, so their timing is not reliable.
+	// The check requires only one valid web.vitals.* data point, not every name.
 	if !seenAny {
 		t.Error("expected at least one web.vitals.* metric, found none")
 	}
@@ -286,9 +281,9 @@ func assertMetrics(t *testing.T, store *collector.Store) {
 	assertAgentRedMetrics(t, points)
 }
 
-// assertAgentRedMetrics checks the agent-side RED metrics the fixture enables via
-// agent_metrics. These mirror Observe's `spanmetrics` connector output, which the
-// Service Explorer queries when APM.flagREDMetricsGeneratedByAgent is true.
+// assertAgentRedMetrics checks the agent-side RED metrics that agent_metrics enables.
+// They copy the output of the Observe `spanmetrics` connector.
+// Service Explorer reads them when APM.flagREDMetricsGeneratedByAgent is true.
 func assertAgentRedMetrics(t *testing.T, points []collector.MetricPoint) {
 	wantTypes := map[string]string{
 		"traces.span.metrics.calls":            "sum",
@@ -314,8 +309,8 @@ func assertAgentRedMetrics(t *testing.T, points []collector.MetricPoint) {
 			t.Errorf("metric %q: unit = %q, want ms", p.MetricName, p.Unit)
 		}
 
-		// Implicit connector dimensions. service.name lives on the resource, per
-		// resource_metrics_key_attributes, so it must not be a data point attribute.
+		// The connector adds span.name and span.kind. resource_metrics_key_attributes
+		// puts service.name on the resource, so it must not be on the data point.
 		for _, dim := range []string{"span.name", "span.kind"} {
 			if _, ok := p.Attrs[dim]; !ok {
 				t.Errorf("metric %q: missing dimension %q", p.MetricName, dim)
@@ -327,18 +322,17 @@ func assertAgentRedMetrics(t *testing.T, points []collector.MetricPoint) {
 		if p.ResourceAttrs["service.name"] != "functional-test-app" {
 			t.Errorf("metric %q: resource service.name = %v, want functional-test-app", p.MetricName, p.ResourceAttrs["service.name"])
 		}
-		// The fixture does not set service_namespace, so the key must still be
-		// present on the resource, with an empty string rather than missing.
+		// The fixture sets no service_namespace. RED metrics must still have the key, with an empty string.
 		if v, ok := p.ResourceAttrs["service.namespace"]; !ok || v != "" {
 			t.Errorf("metric %q: resource service.namespace = %v (present=%v), want \"\" (present=true)", p.MetricName, v, ok)
 		}
 
-		// status.code is the pre-transform spelling. Observe wants otel.status_code.
+		// status.code is the name before the transform. Observe expects otel.status_code.
 		if _, ok := p.Attrs["status.code"]; ok {
 			t.Errorf("metric %q: unexpected status.code dimension, want otel.status_code", p.MetricName)
 		}
 
-		// The summary streams drop the two high-cardinality dimensions.
+		// The summary streams drop two high-cardinality dimensions.
 		if strings.HasSuffix(p.MetricName, ".summary") {
 			for _, dim := range []string{"otel.status_description", "server.address"} {
 				if _, ok := p.Attrs[dim]; ok {
@@ -350,7 +344,7 @@ func assertAgentRedMetrics(t *testing.T, points []collector.MetricPoint) {
 		if kind, ok := p.Attrs["span.kind"].(string); ok {
 			kinds[kind] = true
 			// INTERNAL spans (documentLoad, resourceFetch, user_interaction) are not
-			// requests, so counting them makes the rate meaningless.
+			// requests. If they are counted, the request rate is wrong.
 			if kind == "SPAN_KIND_INTERNAL" {
 				t.Errorf("metric %q: INTERNAL spans must not be metered", p.MetricName)
 			}
@@ -363,7 +357,7 @@ func assertAgentRedMetrics(t *testing.T, points []collector.MetricPoint) {
 		}
 	}
 
-	// page_view is the SERVER root. The fixture's fetch() produces the CLIENT span.
+	// page_view is the SERVER root span. The fixture fetch() makes the CLIENT span.
 	if !kinds["SPAN_KIND_SERVER"] {
 		t.Error("expected a SPAN_KIND_SERVER RED metric data point (page_view), found none")
 	}
@@ -371,7 +365,7 @@ func assertAgentRedMetrics(t *testing.T, points []collector.MetricPoint) {
 		t.Error("expected a SPAN_KIND_CLIENT RED metric data point (fetch), found none")
 	}
 
-	// The full stream must carry the peer dimension that draws the service-map edge.
+	// The full stream must have server.address. The service map uses it to draw the edge.
 	foundPeer := false
 	for _, p := range points {
 		if p.MetricName != "traces.span.metrics.calls" {
@@ -389,8 +383,8 @@ func assertAgentRedMetrics(t *testing.T, points []collector.MetricPoint) {
 	}
 }
 
-// assertSpansUnchangedByAgentMetrics proves the span-metrics processor is read-only:
-// the dimensions it derives must never be written back onto a span.
+// assertSpansUnchangedByAgentMetrics checks that the span-metrics processor does not
+// write its derived dimensions back onto spans.
 func assertSpansUnchangedByAgentMetrics(t *testing.T, store *collector.Store) {
 	derived := []string{"span.name", "span.kind", "otel.status_code", "otel.status_description", "observe.status_code"}
 	spans := store.Spans()
@@ -437,9 +431,7 @@ func assertLogs(t *testing.T, store *collector.Store) {
 	assertResourceAttrs(t, records[0].ResourceAttrs)
 }
 
-// assertCorrelation checks that logs carry trace IDs and span IDs belonging to a
-// trace actually seen in the traces export. This is the whole point of RUM
-// distributed tracing being useful for debugging.
+// assertCorrelation checks that at least one log has the trace ID of a span in the traces export.
 func assertCorrelation(t *testing.T, store *collector.Store) {
 	spanTraceIDs := map[string]bool{}
 	for _, sp := range store.Spans() {
@@ -477,7 +469,7 @@ func assertResourceAttrs(t *testing.T, attrs map[string]interface{}) {
 			t.Errorf("resource attr %q missing", k)
 		}
 	}
-	// The fixture sets no service_namespace, so the key follows the configuration: absent.
+	// The fixture sets no service_namespace, so the key must be absent.
 	if _, ok := attrs["service.namespace"]; ok {
 		t.Errorf("resource attr \"service.namespace\" is present, want absent when unconfigured")
 	}
@@ -496,16 +488,14 @@ func newAllocator(ctx context.Context) (context.Context, context.CancelFunc, err
 	if chromeURL := os.Getenv("CHROME_URL"); chromeURL != "" {
 		return browser.RemoteAllocator(ctx, chromeURL)
 	}
-	// No remote Chrome configured. Fall back to a local Chrome/Chromium
-	// found on PATH, for running `go test` directly on a dev machine.
+	// Without CHROME_URL, use a local Chrome or Chromium on PATH. This lets you run `go test` on a dev machine.
 	allocCtx, cancel := chromedp.NewExecAllocator(ctx, chromedp.DefaultExecAllocatorOptions[:]...)
 	return allocCtx, cancel, nil
 }
 
-// logFilteringUnmarshalNoise drops cdproto's "could not unmarshal event"
-// warnings for CDP Network.* events it does not fully model (for example, a
-// cookiePartitionKey field shape mismatch). These are harmless and unrelated
-// to the OTLP JSON this suite actually asserts on. All other errors pass through.
+// logFilteringUnmarshalNoise drops the cdproto "could not unmarshal event" warnings.
+// cdproto does not fully model some CDP Network.* events, for example the cookiePartitionKey shape.
+// The warnings are harmless and do not affect the OTLP checks. Other errors are logged.
 func logFilteringUnmarshalNoise(format string, args ...interface{}) {
 	if strings.Contains(format, "could not unmarshal event") {
 		return
@@ -520,8 +510,7 @@ func envOr(key, def string) string {
 	return def
 }
 
-// repoRootDir walks up from the test's working directory (tests/functional)
-// to the observe-brum package root, identified by package.json.
+// repoRootDir walks up from tests/functional to the first folder that has a package.json.
 func repoRootDir(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()

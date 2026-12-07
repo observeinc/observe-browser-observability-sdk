@@ -34,13 +34,14 @@
     </div>
 
     <script>
-        // Mirror of decodeBrumToken in frontend/src/telemetry/brum.js — keep in sync.
+        // This must stay in sync with decodeBrumToken in src/brum.js.
+        // btoa accepts Latin-1 characters only, so a non-ASCII token causes an error.
         function encode(raw) {
             if (!raw) return '';
-            const a = raw.split('').reverse().join('');         // reverse bytes
-            const b = btoa(a);                                  // base64
-            const c = b.split('').reverse().join('');           // reverse string
-            const d = btoa(c);                                  // base64
+            const a = raw.split('').reverse().join('');
+            const b = btoa(a);
+            const c = b.split('').reverse().join('');
+            const d = btoa(c);
             return 'OBV1:' + d;
         }
         function decode(s) {

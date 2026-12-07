@@ -27,12 +27,11 @@ for arg in "$@"; do
     esac
 done
 
-# Version: env var > package.json > fallback
 if [[ -z "${VERSION:-}" ]]; then
     VERSION="$(node -e "process.stdout.write(require('$ROOT/package.json').version)" 2>/dev/null || echo '0.0.1')"
 fi
 
-# Dev builds: stamp version with Zulu time to seconds
+# The UTC timestamp gives each dev build a unique version.
 if [[ "$DEV_MODE" == "true" ]]; then
     VERSION="${VERSION}-$(date -u +%Y%m%dT%H%M%SZ)"
 fi
@@ -55,7 +54,6 @@ fi
 
 mkdir -p "$(dirname "$OUT")"
 
-# esbuild: bundle + minify into OUT directly (UMD format).
 ESBUILD_FLAGS=(
     "$SRC"
     --bundle

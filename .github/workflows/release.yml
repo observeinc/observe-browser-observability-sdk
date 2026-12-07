@@ -13,6 +13,7 @@ on:
         type: boolean
         default: false
 
+# gh release create needs write access to make the tag and the release.
 permissions:
   contents: write
 
@@ -51,7 +52,6 @@ jobs:
             exit 1
           fi
 
-      # Production build: minified, no source map. The version comes from package.json.
       - name: Build
         run: ./build.sh
 
@@ -59,8 +59,8 @@ jobs:
       - name: Unit tests
         run: npm run test:unit
 
-      # Go and headless Chrome suite in Docker Compose. It rebuilds the bundle with
-      # the same version, so the published asset is the one these tests load.
+      # This runs the Go and headless Chrome suite in Docker Compose. It rebuilds the
+      # bundle with the same version, so these tests load the published asset.
       - name: Functional tests
         run: ./test.sh --functional
 

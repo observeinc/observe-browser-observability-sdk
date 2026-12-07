@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// sdk-constants.js holds the SDK identity and the build-stamped version.
-// brum.js imports this file, and esbuild inlines it at bundle time.
-// esbuild --define substitutes __BRUM_VERSION__. The typeof guard supplies a fallback value.
+// esbuild --define replaces __BRUM_VERSION__ at build time. Without the esbuild build,
+// the typeof check prevents a ReferenceError and gives 'dev'.
 
 export const BRUM_SDK_NAME = 'observe-brum';
 

@@ -1,9 +1,5 @@
-// Package collector implements a minimal in-memory OTLP/HTTP JSON collector
-// used to capture and inspect telemetry emitted by the BRUM bundle during
-// functional tests. It does not validate against the full OTLP protobuf
-// schema. It decodes the JSON encoding that OTLPTraceExporter, OTLPMetricExporter,
-// and OTLPLogExporter actually send (application/json), and exposes flattened,
-// easy-to-assert-on views of spans, metric data points, and log records.
+// Package collector is an in-memory OTLP/HTTP JSON collector for the functional tests.
+// It decodes only the JSON that the OTLP exporters send. It does not check the full OTLP protobuf schema.
 package collector
 
 import (
@@ -60,9 +56,8 @@ type Store struct {
 	traces  []RawPayload
 	metrics []RawPayload
 	logs    []RawPayload
-	// Headers captures request headers seen on each signal's most recent export,
-	// keyed by signal ("traces"|"metrics"|"logs"). Used to assert on
-	// bearer_token and x-observe-target-package routing.
+	// Headers holds the request headers of the latest export for each signal ("traces", "metrics", "logs").
+	// Tests can use it to check bearer_token and x-observe-target-package routing.
 	Headers map[string]map[string]string
 }
 
@@ -96,8 +91,6 @@ func (s *Store) Counts() (traces, metrics, logs int) {
 	defer s.mu.Unlock()
 	return len(s.traces), len(s.metrics), len(s.logs)
 }
-
-// ---- attribute decoding ----
 
 func attrValue(v map[string]interface{}) interface{} {
 	if sv, ok := v["stringValue"]; ok {
@@ -155,8 +148,6 @@ func parseNanos(v interface{}) int64 {
 	}
 	return 0
 }
-
-// ---- flattening ----
 
 // Spans returns every span across all received /v1/traces export payloads.
 func (s *Store) Spans() []Span {
@@ -237,8 +228,8 @@ func (s *Store) MetricPoints() []MetricPoint {
 					if hist, ok := m["histogram"].(map[string]interface{}); ok {
 						out = appendHistogramPoints(out, hist, name, unit, "histogram", resAttrs)
 					}
-					// The agent RED duration metric uses an exponential histogram, per
-					// Observe's spanmetrics config (histogram.exponential.max_size: 100).
+					// The agent RED duration metric is an exponential histogram, as in the
+					// Observe spanmetrics config (histogram.exponential.max_size: 100).
 					if hist, ok := m["exponentialHistogram"].(map[string]interface{}); ok {
 						out = appendHistogramPoints(out, hist, name, unit, "exponentialHistogram", resAttrs)
 					}
@@ -279,9 +270,8 @@ func (s *Store) MetricPoints() []MetricPoint {
 	return out
 }
 
-// appendHistogramPoints flattens the data points of a histogram or exponential
-// histogram metric into out. Both OTLP shapes carry the same count and sum fields,
-// so the same parsing serves both.
+// appendHistogramPoints handles both histogram and exponential histogram data points.
+// Both OTLP shapes have the same count and sum fields.
 func appendHistogramPoints(out []MetricPoint, hist map[string]interface{}, name, unit, instrumentType string, resAttrs map[string]interface{}) []MetricPoint {
 	dps, _ := hist["dataPoints"].([]interface{})
 	for _, dpRaw := range dps {
@@ -364,7 +354,7 @@ func (s *Store) LogRecords() []LogRecord {
 	return out
 }
 
-// DecodePayload is a small helper for handlers to turn a request body into a RawPayload.
+// DecodePayload decodes an OTLP JSON request body.
 func DecodePayload(body []byte) (RawPayload, error) {
 	var p RawPayload
 	if err := json.Unmarshal(body, &p); err != nil {

@@ -13,8 +13,7 @@
       trace_sample_rate: 1.0,
       compress:          false, // keep mock collector decoding plain JSON, no gzip
       console_banner:    false,
-      // Agent-side RED metrics, so the functional run exercises the span-metrics
-      // processor against a real browser and a real fetch.
+      // Turns on agent-side RED metrics, to test the span-metrics processor with a real browser and fetch.
       agent_metrics:     { enabled: true },
       // Default trace: 'separate', so clicks go to the interaction trace that page_view names.
       user_interactions: true,
@@ -28,14 +27,13 @@
   <img id="lcp-image" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBTAA7" width="200" height="200" alt="lcp candidate">
 
   <script>
-    // Exercised by the Go test via chromedp. Kept as plain globals so
-    // Actions can call them directly without inline JS string fragility.
+    // The Go test calls these globals through chromedp, so it does not need long inline JS strings.
     window.__test = {
       logSomething: () => console.log('functional-test console log'),
       throwError: () => { setTimeout(() => { throw new Error('functional-test thrown error'); }, 0); },
       fetchSomething: () => fetch('/fixture.html', { method: 'GET' }).catch(() => {}),
     };
-    // The click handler makes a request, so the test can assert it nests under the click.
+    // The click handler makes a request, so the test can check that it is a child of the click span.
     document.getElementById('click-target').addEventListener('click', () => {
       fetch('/fixture.html?from=click', { method: 'GET' }).catch(() => {});
     });

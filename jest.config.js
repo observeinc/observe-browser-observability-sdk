@@ -1,8 +1,8 @@
 module.exports = {
   testEnvironment: 'jsdom',
   testEnvironmentOptions: {
-    // Gives window.location a real, correct value (pathname '/test.html')
-    // without the tests reassigning it (which jsdom rejects as navigation).
+    // This gives window.location a real value (pathname '/test.html').
+    // Tests cannot reassign window.location, because jsdom rejects it as navigation.
     url: 'http://localhost/test.html',
   },
   testMatch: ['**/*.test.js'],
@@ -14,7 +14,7 @@ module.exports = {
   transformIgnorePatterns: [
     'node_modules/(?!(@opentelemetry)/)',
   ],
-  // Coverage config (opt-in via --coverage flag)
+  // Coverage runs only with the --coverage flag.
   collectCoverageFrom: [
     'src/**/*.js',
     '!src/**/*.d.ts',

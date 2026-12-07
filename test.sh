@@ -51,6 +51,7 @@ run_functional() {
     npm run build
 
     echo "→ Running functional tests (Docker + headless Chrome)..."
+    # Turn off errexit, so that the cleanup runs when the tests fail.
     set +e
     docker compose -f tests/functional/docker-compose.yml up \
         --abort-on-container-exit --exit-code-from gotest
