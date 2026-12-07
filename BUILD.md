@@ -49,7 +49,7 @@ The Release workflow in `.github/workflows/release.yml` publishes a GitHub relea
 
 To publish a release:
 
-1. Set the new version in `package.json` and push the change.
+1. Run `./tools/bump-version.sh` to set the new version, then commit and push the change. The script shows the current version and asks for the new version. To skip the question, give `patch`, `minor`, `major` or an exact version as the argument.
 2. In the GitHub repository, open Actions, then select Release.
 3. Select Run workflow, then select the branch to release from.
 4. If the release is not stable, select the pre-release option.
