@@ -99,6 +99,9 @@ Set every option on `window.OBSERVE_BRUM` before you load the script. No option 
 |---|---|---|---|
 | `trace_mode` | string | `'unified'` | One of `'unified'`, `'split'` or `'stock'`. See [Trace modes](#trace-modes). |
 | `trace_sample_rate` | number | `1.0` | Sampling rate from 0.0 to 1.0. |
+| `export_check` | boolean or object | `true` | Turn tracing off for the session if exports fail fast. See [Export check](#export-check). |
+| `export_check.fast_fail_ms` | number | `1000` | A network error that comes back sooner than this time, in milliseconds, counts as a blocked endpoint. The agent clamps the value from `1` to `10000`. |
+| `trace_max_age_ms` | number | `1800000` | Maximum life of one trace ID in milliseconds. The default is 30 minutes. The agent clamps the value to 1 minute (`60000`) at the lowest and 24 hours (`86400000`) at the highest. `0` turns the cap off. See [Trace age cap](#trace-age-cap). |
 
 #### Trace modes
 
@@ -113,6 +116,41 @@ The `trace_mode` option sets how the agent groups spans into traces. A `page_vie
 In this version, `'split'` and `'stock'` produce the same spans.
 
 If `trace_mode` is `'split'` or `'stock'`, the agent sets `user_interactions.trace` to `'separate'`. The agent ignores a `'page_view'` value, because these modes have no `page_view` trace.
+
+#### Export check
+
+An ad blocker, a DNS blocker or a CORS error can stop the exports. The agent still sends a `traceparent` header on each fetch and XHR call. The backend then records traces that name browser spans that never arrive. The export check limits these incomplete traces.
+
+The agent uses the result of its real exports. It sends no extra request. Each export attempt, on any signal, has one of two results:
+
+1. A fast failure is a network error that comes back sooner than `export_check.fast_fail_ms`. A blocked request fails in this way.
+2. Every other result is a success. This includes any HTTP response, a timeout, and a network error that takes longer. The retry logic handles these failures (see `retry`).
+
+The first result of a session sets the export state. The agent keeps the state in the session entry in `sessionStorage` (`observe_brum_session`), so a new session starts with no state. A fast failure at any time sets the state to closed. When the state is closed, the agent records no spans, drops the queued spans, and sends no `traceparent` header. A success does not change a closed state back to open.
+
+Later page loads in the same session read the state, so a closed session starts closed. A new session starts open, and its first export result decides again. If the session changes while a page is open, new page views and [trace rollovers](#trace-age-cap) record again.
+
+The first page load of a session sends `traceparent` headers before any export result exists. If the endpoint is blocked, the traces of that page can be incomplete in the backend.
+
+The check covers traces only. Logs and metrics still export, and their results also set the state. If the state is closed, a log record can still carry the ID of a trace that the agent did not send. Set `export_check` to `false` to turn the check off. `window.__ogm.traceExport` shows the state: `'open'` or `'closed'`.
+
+#### Trace age cap
+
+In unified mode, one page view can stay open for hours, for example a dashboard in a tab that stays open all day. Without a cap, every later fetch and XHR span goes into the one `page_view` trace. The `trace_max_age_ms` option limits the life of a trace ID. The age counts from the start of `page_view`.
+
+When a trace reaches the cap, the agent does a rollover. A rollover changes the trace IDs and keeps the page view:
+
+1. The agent starts a `page_view_continuation` span in a new trace. Later fetch spans, XHR spans and logs go into this trace.
+2. With `user_interactions.trace` set to `'separate'`, the agent also makes a new interaction trace ID. Later interactions go into this trace.
+3. With `user_interactions.trace` set to `'page_view'`, later interactions are children of the `page_view_continuation` span.
+4. The agent ends the `page_visit` span with `page_view.end_reason` set to `trace_rollover`. Then it starts a new `page_visit` span in the new trace.
+5. The agent starts the age count again. Each new segment gets the full `trace_max_age_ms` before the next rollover.
+
+A trace segment is the time between two rollovers. The grouping of spans in each segment is the same as in the first segment. All segments of a page view have the same `page_view.id`. A new page view always starts a new trace and a new age count.
+
+A fetch, XHR or interaction that is in progress at the rollover stays in its trace. Browsers slow down timers in hidden tabs. The agent therefore also checks the age before each new request, log or interaction.
+
+In `'split'` and `'stock'` modes, each request and each interaction is already its own root trace. The cap has no effect in these modes.
 
 ### Signal toggles
 
@@ -132,7 +170,7 @@ If `trace_mode` is `'split'` or `'stock'`, the agent sets `user_interactions.tra
 | `network_requests` | boolean | `true` | Trace fetch and XHR requests. |
 | `user_interactions` | boolean or object | `false` | Track DOM events such as clicks. See [User interactions](#user-interactions). This feature is opt-in and can capture personal data. |
 | `dom_elements` | boolean | `true` | Include DOM element attributes. |
-| `spa_routes` | boolean | `false` | Track single-page navigations. |
+| `spa_routes` | boolean | `false` | Start a new page view on each route change in a single-page application. The OTel `NavigationInstrumentation` detects the changes: a `pushState` or a `popstate` (back, forward or a hash change) that changes the URL. A `replaceState` call, or a change to the same URL, does not start a page view. |
 
 ### OpenTelemetry browser events
 
@@ -144,6 +182,8 @@ The [opentelemetry-browser](https://github.com/open-telemetry/opentelemetry-brow
 | `error_source` | `'otel'` | `ErrorsInstrumentation` | `exception` |
 | `navigation_events` | `true` | `NavigationInstrumentation` | `browser.navigation` |
 | `load_timing` | `'events'` | `NavigationTimingInstrumentation` and `ResourceTimingInstrumentation` | `browser.navigation_timing` and `browser.resource_timing` |
+
+The default `cwv_mode`, `'metrics'`, also uses `WebVitalsInstrumentation`. The agent turns each `browser.web_vital` event into a `web.vitals.*` histogram value, and sends no event. This mode needs the metrics signal, not the logs signal.
 
 ```html
 <script>
@@ -214,12 +254,12 @@ With `trace: 'separate'`, the agent makes a trace ID for interactions at the sta
 
 1. Each interaction span is a root span in the interaction trace, with no parent span.
 2. Every span in the interaction trace has the `page_view.trace_id` and `page_view.span_id` attributes.
-3. Each interaction span has an OTel span link to `page_view`.
+3. Each interaction span has an OTel span link to `page_view`. After a [trace rollover](#trace-age-cap), the link goes to the `page_view_continuation` span of the same segment.
 4. A fetch or XHR call in the event handler is a child of the interaction span. Its `traceparent` header carries the interaction trace to the backend.
 
 The interaction trace also holds the `page_visit` span from [Time on page](#time-on-page). The `user_interaction.trace_id` on `page_view` therefore always names a trace that exists. This is true also for a page view with no interaction.
 
-A new page view gets a new interaction trace ID. In a single-page application, set `spa_routes` to `true` to start a new page view on each route change. A bfcache restore always starts a new page view. If `spa_routes` is `false`, all interactions until the next full page load share one interaction trace.
+A new page view gets a new interaction trace ID. A trace rollover also makes a new interaction trace ID, and puts it on the `page_view_continuation` span as `user_interaction.trace_id`. The `page_view.trace_id` attribute always names the trace of the original `page_view` span. In a single-page application, set `spa_routes` to `true` to start a new page view on each route change. A bfcache restore always starts a new page view. If `spa_routes` is `false`, all interactions until the next full page load share one interaction trace.
 
 If `page_view` is not sampled, the agent makes no interaction trace ID, and the interactions are not sampled either. If `trace_sample_rate` is below `1.0`, the interaction trace has its own sampling decision. The ID on `page_view` can then name a trace that the agent did not send. In `split` and `stock` trace modes there is no page view, so each interaction is the root of its own trace.
 
@@ -227,14 +267,15 @@ To stop the agent from recording an element, add the `data-brum-ignore` attribut
 
 #### Time on page
 
-The agent records the time on page as one `page_visit` span for each page view. The span is part of the user interactions feature:
+The agent records the time on page as one `page_visit` span for each page view, or for each trace segment after a [trace rollover](#trace-age-cap). The span is part of the user interactions feature:
 
 1. Name is `visit {route}`, for example `visit /accounts`. This is the `{verb} {target}` form that `GET /path` also uses.
 2. Kind is INTERNAL, and `browser.span_type` is `page_visit`.
 3. With `trace: 'separate'`, the span is a root span in the interaction trace, with a span link to `page_view`. With `trace: 'page_view'`, the span is a child of `page_view`.
 4. The span starts with `page_view` and ends at the end of the page view. That is the `pagehide` event, or an SPA route change with `spa_routes` set to `true`. The span duration is the total time on the page.
-5. `page_view.visible_duration` is the time in seconds that the tab was visible. The OTel semantic conventions use seconds for durations.
-6. `page_view.end_reason` is `pagehide` or `route_change`.
+5. A trace rollover ends the span early and starts a new one. The total time on the page is then the sum of the `page_visit` spans with the same `page_view.id`.
+6. `page_view.visible_duration` is the time in seconds that the tab was visible. The OTel semantic conventions use seconds for durations.
+7. `page_view.end_reason` is `pagehide`, `route_change` or `trace_rollover`.
 
 If a mobile browser discards a hidden tab without a `pagehide` event, the `page_visit` span for that page view is lost.
 
@@ -274,7 +315,7 @@ window.OBSERVE_BRUM = {
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `scrub_url_params` | string[] | `['token', 'session', 'password', 'access_token', 'refresh_token', 'sig', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token', 'X-Goog-Signature']` | Query parameters to redact. |
-| `compress` | boolean | `true` | Gzip OTLP payloads. |
+| `compress` | boolean | `true` | Gzip OTLP payloads. The agent sends every export with `fetch`, also when this value is `false`. |
 
 ### Agent RED metrics
 
@@ -339,7 +380,7 @@ The agent uses a single endpoint, so the captured address is whichever IP family
 |---|---|
 | `unified` | One trace per page. `page_view` is the root, and all activity is a child of it. |
 | `split` | Document loads sit under a `dom_loads` root. Each fetch and XHR call is its own trace. |
-| `stock` | No custom roots. The OTel auto-instrumentations emit separate traces. |
+| `stock` | No custom roots. The OTel instrumentations emit separate traces. |
 
 ---
 
@@ -351,7 +392,7 @@ The bundle exposes `window.__ogm` for programmatic use.
 // Run code with the page_view context
 window.__ogm.withPageContext(() => {
   // Code here inherits the page_view span context
-  fetch('/api/data'); // Parented under page_view
+  fetch('/api/data'); // Parented under page_view, or the continuation span after a trace rollover
 });
 
 // End the current page_view span early
@@ -361,6 +402,7 @@ window.__ogm.endPageView();
 console.log(window.__ogm.sessionId);    // 30-minute rolling session UUID
 console.log(window.__ogm.pageViewId);   // Per-navigation UUID
 console.log(window.__ogm.version);      // BRUM version
+console.log(window.__ogm.traceExport);  // 'open' or 'closed' (see Export check)
 ```
 
 ---
@@ -380,14 +422,29 @@ The `page_view` span is the root span in unified mode:
 - A 5xx response sets the span status to error, per the OTel HTTP semantic conventions for a SERVER span. A 4xx response does not set the span status to error, because a 4xx response is the fault of the caller and not this page.
 - Parent of every child span in the page: document load, resource loads, network calls, interactions and errors.
 
-The `fetch` and `xhr` spans are auto-instrumented (CLIENT kind):
+The `page_view_continuation` span is the root span of each new trace after a [trace rollover](#trace-age-cap):
+- Kind is INTERNAL, so RED metrics do not count it as a request.
+- Name is `continue {route}`, for example `continue /accounts`.
+- A `browser.span_type` attribute set to `page_view_continuation`.
+- The same `page_view.id` as the `page_view` span, and an OTel span link to the `page_view` span.
+- `page_view.trace_id` and `page_view.span_id` name the `page_view` span.
+- `page_view.trace_segment` is the number of the segment: `1` for the first rollover, `2` for the second.
+- With `user_interactions.trace` set to `'separate'`, `user_interaction.trace_id` names the interaction trace of the segment.
+- The span ends at the next rollover or at the end of the page view.
+
+The `fetch` and `xhr` spans come from the Fetch and XHR instrumentations in `@opentelemetry/browser-instrumentation` (CLIENT kind):
 - Name is `{method} {route}`, for example `GET /api/accounts`.
-- Attributes: `server.address`, `server.port`, `url.full` (scrubbed), `url.template`, `http.request.method`, `http.response.status_code`.
+- Attributes: `server.address`, `server.port`, `url.full`, `url.template`, `http.request.method`, `http.response.status_code`.
+- `url.full` has the user name, the password and the signature parameters from the OTel URL semantic conventions replaced with `REDACTED`. Then the agent applies `scrub_url_params`.
+- A network error or a 4xx or 5xx response sets the span status to error and adds `error.type`, for example `TypeError` or `503`. An aborted request is not an error.
 - The agent injects the W3C `traceparent` header into the request, which links the browser span to the backend trace.
 
-The document-load spans are `documentLoad`, `documentFetch` and `resourceFetch` (INTERNAL kind):
+The document-load spans are `documentLoad`, `documentFetch` and `resourceFetch`:
 - The OTel document-load instrumentation emits these spans for the page load and its static resources.
-- A `resourceFetch` span for a static resource carries `server.address`.
+- `documentLoad` covers the whole page load. Its kind is INTERNAL.
+- `documentFetch` (the HTML document) and `resourceFetch` (each static resource) record one HTTP request each. Their kind is CLIENT, which the agent sets, because the instrumentation starts every span as INTERNAL.
+- `documentFetch` and `resourceFetch` carry `server.address`, and `server.port` when the URL has a port.
+- With `agent_metrics` on, RED metrics count `documentFetch` and `resourceFetch` as CLIENT calls, because CLIENT is in the default `span_kinds`.
 - The agent drops the duplicate `resourceFetch` span for a `fetch` or `xhr` call, because that call already has its own CLIENT span.
 
 The `user_interaction` spans are opt-in. The stock OTel user-interaction plugin emits them:
@@ -469,10 +526,10 @@ The agent attaches these attributes to every signal.
 | `service.namespace` | The configured value. If you do not set it, the key is absent. RED metrics send `''` instead. |
 | `process.runtime.name` | `browser`. |
 | `process.runtime.version` | The user agent string. |
-| `browser.language` | From the native OTel browser detector. |
-| `browser.platform` | From the native OTel browser detector. |
-| `browser.mobile` | From the native OTel browser detector. |
-| `user_agent.original` | From the native OTel browser detector. |
+| `browser.language` | From the browser detector in `@opentelemetry/browser-sdk`. |
+| `browser.platform` | From the browser detector in `@opentelemetry/browser-sdk`. |
+| `browser.mobile` | From the browser detector in `@opentelemetry/browser-sdk`. |
+| `user_agent.original` | From the browser detector in `@opentelemetry/browser-sdk`. |
 | `screen.width` and `screen.height` | Device screen resolution. |
 | `telemetry.distro.name` | `observe-brum`. |
 | `telemetry.distro.version` | Bundle version. |
