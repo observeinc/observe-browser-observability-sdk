@@ -28,6 +28,8 @@ beforeAll(() => {
   }
   if (typeof global.Request === 'undefined') global.Request = class Request {};
   global.PerformanceResourceTiming = class PerformanceResourceTiming {};
+  // The web-vitals attribution build checks entries against this class.
+  global.PerformanceNavigationTiming = class PerformanceNavigationTiming {};
   Object.defineProperty(document, 'visibilityState', { writable: true, value: 'visible' });
   global.performance.getEntriesByType = () => [];
   global.performance.getEntriesByName = () => [];
@@ -66,15 +68,16 @@ const spans = () => {
   return out;
 };
 
+// The session ID that the bundle reads from sessionStorage (it persists across boots).
+const sessionId = () => {
+  try { return JSON.parse(sessionStorage.getItem('observe_brum_session')).id; } catch (_) { return undefined; }
+};
+
 const settle = async (ticks = 8) => {
   for (let i = 0; i < ticks; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
-/**
- * Loads the bundle, adds a button whose click handler calls fetch, clicks it, then fires
- * pagehide so every provider flushes. ignore adds data-brum-ignore to the button.
- */
-const boot = async ({ config = {}, ignore = false, query = '', waitMs = 0, clicks = 1, spaNav = false, act } = {}) => {
+const boot = async ({ config = {}, ignore = false, query = '', waitMs = 0, clicks = 1, spaNav = false, act, exportFetch, savedState } = {}) => {
   // zone.js reuses the global Zone, so the plugin of the previous bundle still wraps
   // every task. Unpatch it, so only this bundle's interaction spans are active.
   if (window.__ogm && window.__ogm._internal && window.__ogm._internal.unregisterInstrumentations) {
@@ -86,8 +89,9 @@ const boot = async ({ config = {}, ignore = false, query = '', waitMs = 0, click
   jest.resetModules();
   svc = `ui-app-${++bootCount}`;
 
-  fetchMock = jest.fn((input) =>
-    Promise.resolve({
+  fetchMock = jest.fn((input, init) => {
+    if (exportFetch && /\/v1\/(traces|metrics|logs)$/.test(String(input))) return exportFetch(input, init);
+    return Promise.resolve({
       ok: true,
       status: 200,
       statusText: 'OK',
@@ -95,8 +99,8 @@ const boot = async ({ config = {}, ignore = false, query = '', waitMs = 0, click
       headers: { get: () => null },
       text: () => Promise.resolve(''),
       clone() { return this; },
-    })
-  );
+    });
+  });
   global.fetch = fetchMock;
 
   window.OBSERVE_BRUM = {
@@ -111,6 +115,16 @@ const boot = async ({ config = {}, ignore = false, query = '', waitMs = 0, click
     ...config,
   };
 
+  // jsdom keeps sessionStorage between boots, so an export result from an earlier test
+  // would decide the gate. savedState(session) returns the session entry to start with.
+  {
+    const session = JSON.parse(sessionStorage.getItem('observe_brum_session') || 'null');
+    if (session) {
+      delete session.export_ok;
+      sessionStorage.setItem('observe_brum_session', JSON.stringify(session));
+    }
+    if (savedState) sessionStorage.setItem('observe_brum_session', JSON.stringify(savedState(session)));
+  }
   // eslint-disable-next-line no-eval
   eval(BUNDLE);
 
@@ -126,14 +140,14 @@ const boot = async ({ config = {}, ignore = false, query = '', waitMs = 0, click
   });
   if (clicks > 0) button.click();
   await settle(4);
-  // More clicks on the same page, or, with spaNav, one SPA route change before each.
+  // These are more clicks on the same page. With spaNav, one SPA route change comes before each click.
   for (let i = 1; i < clicks; i++) {
     if (spaNav) { history.pushState(null, '', `/route-${i}`); await settle(4); }
     button.click();
     await settle(4);
   }
 
-  if (act) { act(); await settle(4); }
+  if (act) { await act(); await settle(4); }
 
   window.dispatchEvent(new Event('pagehide'));
   await settle();
@@ -170,7 +184,7 @@ describe('user_interactions configuration', () => {
     expect(byType(spans(), 'user_interaction')).toHaveLength(0);
   });
 
-  // A listener for each event in the default list, plus two opt-in events.
+  // The plugin wraps addEventListener, so each event needs a listener before it can record a span.
   const fireAll = (names) => () => {
     for (const n of names) {
       const el = document.createElement(n === 'submit' || n === 'reset' ? 'form' : 'div');
@@ -317,7 +331,7 @@ describe("trace: 'separate' (default)", () => {
     const ids = pvs.map((pv) => pv.attrs['user_interaction.trace_id']);
     expect(new Set(ids).size).toBe(3);
     for (const pv of pvs) {
-      // One click happens on each page view, in that page view's interaction trace.
+      // Each page view has one click, in the interaction trace of that page view.
       const cs = clicks(all).filter((c) => c.traceId === pv.attrs['user_interaction.trace_id']);
       expect(cs).toHaveLength(1);
       expect(cs[0].attrs['page_view.trace_id']).toBe(pv.traceId);
@@ -339,7 +353,7 @@ describe("trace: 'separate' (default)", () => {
   });
 
   test("split trace_mode: each interaction is its own trace, with no page_view to name", async () => {
-    // split mode flushes only metrics on pagehide, so wait for the 1s span batch timer.
+    // In split mode, pagehide flushes only metrics. Thus the test waits for the 1 s span batch timer.
     await boot({ config: { user_interactions: true, trace_mode: 'split', network_requests: false }, waitMs: 1300 });
     const all = spans();
     const click = clickSpan(all);
@@ -373,7 +387,7 @@ describe('time on page (page_visit span)', () => {
     expect(v.attrs['page_view.id']).toBe(pv.attrs['page_view.id']);
     expect(v.attrs['page_view.end_reason']).toBe('pagehide');
     expect(v.links).toEqual([expect.objectContaining({ traceId: pv.traceId, spanId: pv.spanId })]);
-    // Ends at pagehide, not with the load subtree: it outlives page_view.
+    // The visit span ends at pagehide, not with the load subtree. Thus it ends after page_view.
     expect(nanos(v.endTimeUnixNano) >= nanos(pv.endTimeUnixNano)).toBe(true);
   });
 
@@ -422,5 +436,397 @@ describe('time on page (page_visit span)', () => {
   test('disabled user_interactions: no visit span', async () => {
     await boot();
     expect(visits(spans())).toHaveLength(0);
+  });
+});
+
+describe('trace age cap (trace_max_age_ms)', () => {
+  const MIN = 60 * 1000;
+  const cont = (all) => byType(all, 'page_view_continuation');
+  const visits = (all) => byType(all, 'page_visit');
+  const reqTo = (all, url) => all.find((s) => s.attrs['url.full'] === url);
+  const fetchUrl = (url) => window.fetch(url, { method: 'GET' }).catch(() => {});
+  const rollover = () => window.__ogm._internal.rolloverTrace();
+
+  test('defaults to 30 minutes, clamps to 1 minute .. 24 hours, and 0 turns it off', async () => {
+    const cases = [[undefined, 30 * MIN], [0, 0], [-5, 0], [5000, MIN], [2 * 60 * MIN, 2 * 60 * MIN], [1e12, 24 * 60 * MIN], ['10', 30 * MIN]];
+    for (const [value, expected] of cases) {
+      await boot({ config: value === undefined ? {} : { trace_max_age_ms: value }, clicks: 0 });
+      expect(window.__ogm._internal.traceMaxAgeMs).toBe(expected);
+    }
+  });
+
+  test('unified: later requests go into a new trace under a page_view_continuation root', async () => {
+    await boot({
+      config: { network_requests: true },
+      clicks: 0,
+      act: async () => {
+        fetchUrl('http://localhost/api/before');
+        await settle(4);
+        rollover();
+        fetchUrl('http://localhost/api/after');
+      },
+    });
+    const all = spans();
+    const pv = byType(all, 'page_view')[0];
+    const [c] = cont(all);
+    expect(cont(all)).toHaveLength(1);
+    expect(c.traceId).not.toBe(pv.traceId);
+    expect(c.name).toBe('continue /test.html');
+    expect(c.kind).toBe(1); // SPAN_KIND_INTERNAL
+    expect(c.parentSpanId || '').toBe('');
+    expect(c.attrs['page_view.id']).toBe(pv.attrs['page_view.id']);
+    expect(c.attrs['page_view.trace_id']).toBe(pv.traceId);
+    expect(c.attrs['page_view.span_id']).toBe(pv.spanId);
+    expect(Number(c.attrs['page_view.trace_segment'])).toBe(1);
+    expect(c.links).toEqual([expect.objectContaining({ traceId: pv.traceId, spanId: pv.spanId })]);
+    expect(reqTo(all, 'http://localhost/api/before').traceId).toBe(pv.traceId);
+    const after = reqTo(all, 'http://localhost/api/after');
+    expect(after.traceId).toBe(c.traceId);
+    expect(after.parentSpanId).toBe(c.spanId);
+  });
+
+  test('each rollover starts a new trace and numbers the segment', async () => {
+    await boot({ clicks: 0, act: () => { rollover(); rollover(); } });
+    const cs = cont(spans());
+    expect(cs).toHaveLength(2);
+    expect(new Set(cs.map((c) => c.traceId)).size).toBe(2);
+    expect(cs.map((c) => Number(c.attrs['page_view.trace_segment'])).sort()).toEqual([1, 2]);
+  });
+
+  test("separate: a new interaction trace and visit span pair with the continuation", async () => {
+    await boot({
+      config: { user_interactions: true, network_requests: true },
+      act: async () => {
+        rollover();
+        document.getElementById('ui-target').click();
+      },
+    });
+    const all = spans();
+    const pv = byType(all, 'page_view')[0];
+    const [c] = cont(all);
+    const uiTrace = c.attrs['user_interaction.trace_id'];
+    expect(uiTrace).toMatch(/^[0-9a-f]{32}$/);
+    expect(uiTrace).not.toBe(pv.attrs['user_interaction.trace_id']);
+
+    const cs = byType(all, 'user_interaction').filter((s) => s.name === 'click');
+    expect(cs).toHaveLength(2);
+    const late = cs.find((s) => s.traceId === uiTrace);
+    expect(late).toBeDefined();
+    expect(late.attrs['page_view.trace_id']).toBe(pv.traceId);
+    expect(late.links).toEqual([expect.objectContaining({ traceId: c.traceId, spanId: c.spanId })]);
+    // The fetch in the handler stays in the interaction trace.
+    const reqs = all.filter((s) => s.attrs['url.full'] === 'http://localhost/api/accounts');
+    expect(reqs.some((r) => r.traceId === uiTrace && r.parentSpanId === late.spanId)).toBe(true);
+
+    const vs = visits(all);
+    expect(vs).toHaveLength(2);
+    const first = vs.find((v) => v.traceId === pv.attrs['user_interaction.trace_id']);
+    const second = vs.find((v) => v.traceId === uiTrace);
+    expect(first.attrs['page_view.end_reason']).toBe('trace_rollover');
+    expect(second.attrs['page_view.end_reason']).toBe('pagehide');
+    expect(second.links).toEqual([expect.objectContaining({ traceId: c.traceId, spanId: c.spanId })]);
+    expect(BigInt(second.startTimeUnixNano) >= BigInt(first.endTimeUnixNano)).toBe(true);
+  });
+
+  test("trace: 'page_view': later interactions and the new visit span are children of the continuation", async () => {
+    await boot({
+      config: { user_interactions: { trace: 'page_view' } },
+      act: () => { rollover(); document.getElementById('ui-target').click(); },
+    });
+    const all = spans();
+    const [c] = cont(all);
+    const cs = byType(all, 'user_interaction').filter((s) => s.name === 'click');
+    expect(cs.filter((s) => s.traceId === c.traceId && s.parentSpanId === c.spanId)).toHaveLength(1);
+    expect(visits(all).filter((v) => v.parentSpanId === c.spanId)).toHaveLength(1);
+  });
+
+  test('a request after the cap rolls over even when the timer has not fired', async () => {
+    const realNow = Date.now;
+    try {
+      await boot({
+        config: { network_requests: true, trace_max_age_ms: MIN },
+        clicks: 0,
+        act: () => {
+          Date.now = () => realNow() + 2 * MIN;
+          fetchUrl('http://localhost/api/after');
+        },
+      });
+    } finally {
+      Date.now = realNow;
+    }
+    const all = spans();
+    const [c] = cont(all);
+    expect(c).toBeDefined();
+    expect(reqTo(all, 'http://localhost/api/after').traceId).toBe(c.traceId);
+  });
+
+  test('0 turns the cap off: no rollover, the request stays in the page_view trace', async () => {
+    const realNow = Date.now;
+    try {
+      await boot({
+        config: { network_requests: true, trace_max_age_ms: 0 },
+        clicks: 0,
+        act: () => {
+          Date.now = () => realNow() + 48 * 60 * MIN;
+          rollover();
+          fetchUrl('http://localhost/api/after');
+        },
+      });
+    } finally {
+      Date.now = realNow;
+    }
+    const all = spans();
+    expect(cont(all)).toHaveLength(0);
+    expect(reqTo(all, 'http://localhost/api/after').traceId).toBe(byType(all, 'page_view')[0].traceId);
+  });
+
+  test('SPA: a route change ends the continuation and the next page view starts at segment 0', async () => {
+    await boot({
+      config: { spa_routes: true, network_requests: true },
+      clicks: 0,
+      act: async () => {
+        rollover();
+        history.pushState(null, '', '/route-x');
+        await settle(4);
+        fetchUrl('http://localhost/api/after');
+      },
+    });
+    history.replaceState(null, '', '/test.html');
+    const all = spans();
+    const pvs = byType(all, 'page_view');
+    expect(pvs).toHaveLength(2);
+    expect(cont(all)).toHaveLength(1);
+    expect(reqTo(all, 'http://localhost/api/after').traceId).toBe(pvs[1].traceId);
+  });
+
+  test('split mode: no continuation span', async () => {
+    await boot({ config: { trace_mode: 'split' }, clicks: 0, act: () => rollover(), waitMs: 1300 });
+    expect(cont(spans())).toHaveLength(0);
+  });
+});
+
+describe('export check (export_check)', () => {
+  const traceparentOf = (url) => {
+    const call = fetchMock.mock.calls.find((c) => c[0] === url);
+    const h = call && call[1] && call[1].headers;
+    if (!h) return undefined;
+    return typeof h.get === 'function' ? h.get('traceparent') : h.traceparent;
+  };
+  const fetchUrl = (url) => window.fetch(url, { method: 'GET' }).catch(() => {});
+  // Bundles from earlier tests stay loaded. They retry in the background and write this entry
+  // on pagehide, so the tests read it before the pagehide at the end of boot().
+  const saved = () => {
+    const v = JSON.parse(sessionStorage.getItem('observe_brum_session') || 'null');
+    return v ? { session: v.id, ok: v.export_ok } : null;
+  };
+  // A tab switch flushes every signal, so the first export happens now.
+  // page_view stays open in jsdom, so a fetch span gives the flush an ended span to export.
+  // The fetch instrumentation ends its span up to 300 ms late, to collect resource timing.
+  const flushNow = async () => {
+    fetchUrl('http://localhost/api/warmup');
+    await new Promise((r) => setTimeout(r, 350));
+    document.visibilityState = 'hidden';
+    document.dispatchEvent(new Event('visibilitychange'));
+    // The export result comes back some ticks after the flush starts.
+    await new Promise((r) => setTimeout(r, 20));
+    document.visibilityState = 'visible';
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  const blocked = () => Promise.reject(new TypeError('Failed to fetch'));
+  const answer = (status) => () => Promise.resolve({ ok: status < 300, status, headers: { get: () => null } });
+
+  test('a successful first export saves an open state for the session', async () => {
+    let state;
+    await boot({ clicks: 0, act: async () => { await flushNow(); state = saved(); } });
+    expect(window.__ogm.traceExport).toBe('open');
+    expect(state).toEqual({ session: sessionId(), ok: true });
+  });
+
+  test('a fast network failure closes the gate: no traceparent, no more spans', async () => {
+    let state;
+    await boot({
+      config: { network_requests: true },
+      clicks: 0,
+      exportFetch: blocked,
+      act: async () => {
+        await flushNow();
+        state = saved();
+        fetchUrl('http://localhost/api/after');
+      },
+    });
+    expect(window.__ogm.traceExport).toBe('closed');
+    expect(state).toEqual({ session: sessionId(), ok: false });
+    expect(traceparentOf('http://localhost/api/after')).toBeFalsy();
+  });
+
+  test('a network failure slower than fast_fail_ms keeps the gate open', async () => {
+    await boot({
+      config: { export_check: { fast_fail_ms: 5 } },
+      clicks: 0,
+      exportFetch: () => new Promise((_, reject) => setTimeout(() => reject(new TypeError('Failed to fetch')), 30)),
+      act: async () => { await flushNow(); await new Promise((r) => setTimeout(r, 50)); },
+    });
+    expect(window.__ogm.traceExport).toBe('open');
+  });
+
+  test('an HTTP error status keeps the gate open', async () => {
+    for (const status of [400, 401, 500, 503]) {
+      let state;
+      await boot({ clicks: 0, exportFetch: answer(status), act: async () => { await flushNow(); state = saved(); } });
+      expect(window.__ogm.traceExport).toBe('open');
+      expect(state).toEqual({ session: sessionId(), ok: true });
+    }
+  });
+
+  test('a saved closed state for this session starts closed', async () => {
+    await boot({
+      config: { network_requests: true },
+      clicks: 0,
+      savedState: (session) => ({ id: session ? session.id : 'tab-session', last: Date.now(), export_ok: false }),
+      act: () => fetchUrl('http://localhost/api/early'),
+    });
+    expect(window.__ogm.traceExport).toBe('closed');
+    expect(spans()).toHaveLength(0);
+    expect(traceparentOf('http://localhost/api/early')).toBeFalsy();
+  });
+
+  test('a saved closed state from another session is ignored', async () => {
+    await boot({
+      config: { network_requests: true },
+      clicks: 0,
+      // An entry older than the 30-minute inactivity limit belongs to an old session.
+      savedState: () => ({ id: 'old-session', last: Date.now() - 31 * 60 * 1000, export_ok: false }),
+      act: () => fetchUrl('http://localhost/api/early'),
+    });
+    expect(window.__ogm.traceExport).toBe('open');
+    expect(traceparentOf('http://localhost/api/early')).toMatch(/^00-[0-9a-f]{32}-/);
+  });
+
+  test('a new session reopens the gate', async () => {
+    const realNow = Date.now;
+    let before;
+    let after;
+    try {
+      await boot({
+        clicks: 0,
+        exportFetch: blocked,
+        act: async () => {
+          await flushNow();
+          before = window.__ogm.traceExport;
+          Date.now = () => realNow() + 31 * 60 * 1000;
+          void window.__ogm.sessionId; // the session times out and rotates
+          // Read now: the pagehide flush at the end of boot() fails again and closes the gate.
+          after = window.__ogm.traceExport;
+        },
+      });
+    } finally {
+      Date.now = realNow;
+    }
+    expect(before).toBe('closed');
+    expect(after).toBe('open');
+  });
+
+  test('false turns the check off', async () => {
+    await boot({
+      config: { export_check: false, network_requests: true },
+      clicks: 0,
+      exportFetch: blocked,
+      act: async () => {
+        await flushNow();
+        fetchUrl('http://localhost/api/after');
+      },
+    });
+    expect(window.__ogm.traceExport).toBe('open');
+    expect(traceparentOf('http://localhost/api/after')).toMatch(/^00-[0-9a-f]{32}-/);
+  });
+});
+
+describe('network instrumentations (upstream fetch and XHR)', () => {
+  const fetchUrl = (url) => window.fetch(url, { method: 'GET' }).catch(() => {});
+  const named = (all, url) => all.find((s) => typeof s.attrs['url.full'] === 'string' && s.attrs['url.full'].startsWith(url));
+
+  test('url.full keeps the semconv redaction and the scrub_url_params scrub', async () => {
+    await boot({
+      config: { network_requests: true },
+      clicks: 0,
+      act: async () => {
+        fetchUrl('http://localhost/api/s3?Signature=abc&AWSAccessKeyId=k&token=t&page=2');
+        await new Promise((r) => setTimeout(r, 20));
+      },
+    });
+    const req = named(spans(), 'http://localhost/api/s3');
+    expect(req.attrs['url.full']).toBe('http://localhost/api/s3?Signature=REDACTED&AWSAccessKeyId=REDACTED&token=%3Credacted%3E&page=2');
+    expect(req.name).toBe('GET /api/s3');
+    expect(req.attrs['server.address']).toBe('localhost');
+  });
+
+  test('an XHR call outside an interaction is a child of page_view', async () => {
+    await boot({
+      config: { network_requests: true },
+      clicks: 0,
+      act: async () => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', 'http://localhost/api/xhr');
+        xhr.send();
+        await new Promise((r) => setTimeout(r, 50));
+      },
+    });
+    const all = spans();
+    const pv = byType(all, 'page_view')[0];
+    const req = named(all, 'http://localhost/api/xhr');
+    expect(req).toBeDefined();
+    expect(req.kind).toBe(3); // SPAN_KIND_CLIENT
+    expect(req.traceId).toBe(pv.traceId);
+    expect(req.parentSpanId).toBe(pv.spanId);
+  });
+
+  test('a fetch network error has ERROR status and error.type', async () => {
+    await boot({
+      config: { network_requests: true },
+      clicks: 0,
+      act: async () => {
+        // The instrumentation holds the mock itself, so change its implementation.
+        // Only the app call fails. Exports still succeed.
+        const impl = fetchMock.getMockImplementation();
+        fetchMock.mockImplementation((input, init) => (String(input).includes('/api/down')
+          ? Promise.reject(new TypeError('Failed to fetch')) : impl(input, init)));
+        fetchUrl('http://localhost/api/down');
+        await new Promise((r) => setTimeout(r, 20));
+      },
+    });
+    const req = named(spans(), 'http://localhost/api/down');
+    expect(req.status.code).toBe(2); // STATUS_CODE_ERROR
+    expect(req.attrs['error.type']).toBe('TypeError');
+  });
+});
+
+describe('spa_routes (OTel NavigationInstrumentation)', () => {
+  const pageViews = async (act) => {
+    await boot({ config: { spa_routes: true }, clicks: 0, act });
+    history.replaceState(null, '', '/test.html');
+    return byType(spans(), 'page_view').map((pv) => pv.attrs['url.full']);
+  };
+
+  test('a pushState to a new URL starts a page view', async () => {
+    const urls = await pageViews(() => history.pushState(null, '', '/next'));
+    expect(urls).toEqual(['http://localhost/test.html', 'http://localhost/next']);
+  });
+
+  test('a pushState to the same URL does not start a page view', async () => {
+    const urls = await pageViews(() => history.pushState(null, '', '/test.html'));
+    expect(urls).toEqual(['http://localhost/test.html']);
+  });
+
+  test('replaceState does not start a page view', async () => {
+    const urls = await pageViews(() => history.replaceState(null, '', '/replaced'));
+    expect(urls).toEqual(['http://localhost/test.html']);
+  });
+
+  test('a hash change starts a page view', async () => {
+    const urls = await pageViews(async () => {
+      window.location.hash = 'section';
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(urls).toEqual(['http://localhost/test.html', 'http://localhost/test.html#section']);
   });
 });

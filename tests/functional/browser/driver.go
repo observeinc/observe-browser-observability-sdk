@@ -1,9 +1,6 @@
-// Package browser wires chromedp to a remote headless Chrome instance
-// (chromedp/headless-shell running in a separate container) reachable over
-// the Chrome DevTools Protocol. Remote debugging returns a websocket URL
-// with the host baked in as seen by Chrome itself (usually "localhost"),
-// which does not resolve from another container. RemoteAllocator rewrites
-// the host to match the one actually used to reach Chrome.
+// Package browser connects chromedp to a remote headless Chrome in another container.
+// Chrome reports a websocket URL with its own host name, usually "localhost".
+// That host does not resolve from another container, so RemoteAllocator replaces it.
 package browser
 
 import (
@@ -19,12 +16,10 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-// RemoteAllocator connects to a Chrome DevTools instance at chromeURL
-// (for example, "http://chrome:9222") and returns a chromedp allocator context.
+// RemoteAllocator returns a chromedp allocator for the Chrome DevTools instance at chromeURL.
 //
-// headless-shell rejects DevTools requests whose Host header is not
-// "localhost" or a bare IP (anti-DNS-rebinding protection), so a Docker
-// Compose service name like "chrome" is resolved to its container IP first.
+// headless-shell rejects a Host header that is not "localhost" or an IP, to block DNS rebinding.
+// So a Compose service name such as "chrome" is first resolved to its IP.
 func RemoteAllocator(ctx context.Context, chromeURL string) (context.Context, context.CancelFunc, error) {
 	chromeURL, err := resolveToIP(chromeURL)
 	if err != nil {
@@ -38,9 +33,8 @@ func RemoteAllocator(ctx context.Context, chromeURL string) (context.Context, co
 	return allocCtx, allocCancel, nil
 }
 
-// resolveToIP rewrites the host component of rawURL to its resolved IP
-// address, retrying while DNS is still propagating on Compose start-up.
-// Leaves "localhost" and already-numeric hosts untouched.
+// resolveToIP replaces the host in rawURL with its IP address.
+// It retries because Compose DNS is not always ready at start-up.
 func resolveToIP(rawURL string) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -64,6 +58,7 @@ func resolveToIP(rawURL string) (string, error) {
 	return "", fmt.Errorf("resolve %q to IP: %w", host, lastErr)
 }
 
+// discoverWebSocketURL retries because the Chrome container can start after the test container.
 func discoverWebSocketURL(chromeURL string) (string, error) {
 	var lastErr error
 	for i := 0; i < 40; i++ {
@@ -94,9 +89,8 @@ func discoverWebSocketURL(chromeURL string) (string, error) {
 	return "", fmt.Errorf("chrome devtools not reachable at %s after retries: %w", chromeURL, lastErr)
 }
 
-// rewriteHost replaces the host:port in wsURL with the host:port used to
-// reach chromeURL, since headless-shell always reports "localhost" in the
-// devtools websocket URL regardless of how it was actually contacted.
+// rewriteHost puts the host:port of chromeURL into wsURL.
+// headless-shell always reports "localhost" in the websocket URL.
 func rewriteHost(wsURL, chromeURL string) (string, error) {
 	ws, err := url.Parse(wsURL)
 	if err != nil {
@@ -112,23 +106,19 @@ func rewriteHost(wsURL, chromeURL string) (string, error) {
 
 // NavigateOptions configures how the fixture page is loaded and torn down.
 type NavigateOptions struct {
-	// Actions run after the page has loaded and before pagehide is triggered.
+	// Actions run after the page loads and before pagehide.
 	Actions []chromedp.Action
-	// SettleAfterActions is how long to wait after Actions before firing
-	// pagehide, giving async instrumentation (fetch spans, CWV callbacks) a
-	// moment to finish.
+	// SettleAfterActions is the wait before pagehide.
+	// It gives async work, such as fetch spans and CWV callbacks, time to finish.
 	SettleAfterActions time.Duration
-	// SettleAfterPagehide is how long to wait after navigating away, giving
-	// the exporter's `fetch(..., {keepalive})` calls time to actually reach
-	// the collector before the test asserts on captured data.
+	// SettleAfterPagehide is the wait after the page closes.
+	// It gives the exporter `fetch(..., {keepalive})` calls time to reach the collector.
 	SettleAfterPagehide time.Duration
 }
 
-// RunFixture loads fixtureURL, runs opts.Actions, then triggers a real
-// pagehide/visibilitychange by navigating to about:blank. This is what
-// causes brum.js to force-flush traces, logs, and Core Web Vitals metrics
-// (see pagehide handlers in src/brum.js). Waiting for a natural 30-second
-// metrics export interval is deliberately avoided.
+// RunFixture loads fixtureURL, runs opts.Actions, then goes to about:blank.
+// The real pagehide makes src/brum.js flush traces, logs and Core Web Vitals at once.
+// This avoids a wait for the 30-second metrics export interval.
 func RunFixture(ctx context.Context, fixtureURL string, opts NavigateOptions) error {
 	settleActions := opts.SettleAfterActions
 	if settleActions == 0 {
@@ -146,7 +136,7 @@ func RunFixture(ctx context.Context, fixtureURL string, opts NavigateOptions) er
 	actions = append(actions, opts.Actions...)
 	actions = append(actions,
 		chromedp.Sleep(settleActions),
-		chromedp.Navigate("about:blank"), // real pagehide/visibilitychange fire here
+		chromedp.Navigate("about:blank"), // fires real pagehide and visibilitychange events
 		chromedp.Sleep(settlePagehide),
 	)
 

@@ -18,7 +18,7 @@
 import { trace, metrics, logs, context, propagation, ROOT_CONTEXT, SpanKind, SpanStatusCode, SeverityNumber, TraceFlags, ValueType } from '@opentelemetry/api';
 import { defaultResource, resourceFromAttributes, detectResources } from '@opentelemetry/resources';
 
-import { TracerProvider, BatchSpanProcessor, TraceIdRatioBasedSampler, ParentBasedSampler, RandomIdGenerator } from '@opentelemetry/sdk-trace';
+import { TracerProvider, BatchSpanProcessor, TraceIdRatioBasedSampler, ParentBasedSampler, RandomIdGenerator, SamplingDecision } from '@opentelemetry/sdk-trace';
 import { ZoneContextManager } from '@opentelemetry/context-zone';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 
@@ -36,11 +36,10 @@ import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
 import { ExportResultCode, CompositePropagator, W3CTraceContextPropagator, W3CBaggagePropagator } from '@opentelemetry/core';
 
 import { registerInstrumentations } from '@opentelemetry/instrumentation';
-import { getWebAutoInstrumentations } from '@opentelemetry/auto-instrumentations-web';
+import { DocumentLoadInstrumentation } from '@opentelemetry/instrumentation-document-load';
 import { UserInteractionInstrumentation } from '@opentelemetry/instrumentation-user-interaction';
-import { browserDetector } from '@opentelemetry/opentelemetry-browser-detector';
+import { browserDetector } from '@opentelemetry/browser-sdk/browser-detector';
 
-// Semconv keys from the OTel library, so spelling tracks the SDK.
 import {
     ATTR_HTTP_REQUEST_METHOD,
     ATTR_HTTP_ROUTE,
@@ -72,11 +71,12 @@ import {
     ATTR_LOG_RECORD_ORIGINAL,
 } from '@opentelemetry/semantic-conventions/incubating';
 
-import { onLCP, onINP, onCLS, onFCP, onTTFB } from 'web-vitals';
 
 // Event-based instrumentations from opentelemetry-browser. Each emits OTel log events
 // and sits behind its own option. The agent's own capture stays the default.
 import { WebVitalsInstrumentation } from '@opentelemetry/browser-instrumentation/experimental/web-vitals';
+import { FetchInstrumentation } from '@opentelemetry/browser-instrumentation/experimental/fetch';
+import { XhrInstrumentation } from '@opentelemetry/browser-instrumentation/experimental/xhr';
 import { ErrorsInstrumentation } from '@opentelemetry/browser-instrumentation/experimental/errors';
 import { NavigationInstrumentation } from '@opentelemetry/browser-instrumentation/experimental/navigation';
 import { NavigationTimingInstrumentation } from '@opentelemetry/browser-instrumentation/experimental/navigation-timing';
@@ -85,12 +85,13 @@ import { ResourceTimingInstrumentation } from '@opentelemetry/browser-instrument
 import {
     BRUM_SDK_NAME,
     BRUM_VERSION,
+    OTEL_SCHEMA_URL,
 } from './sdk-constants.js';
 
 // Replaced at build time by esbuild --define. false in prod, true in dev.
 const _isDev = (typeof __BRUM_DEV__ !== 'undefined') && __BRUM_DEV__;
 
-// OBV1: prefix = versioned encoding. Raw tokens accepted as dev convenience.
+// The OBV1: prefix marks a versioned encoding. Raw tokens are accepted for dev convenience.
 function decodeBrumToken(s) {
     if (!s) return '';
     if (s.indexOf('OBV1:') !== 0) return s;
@@ -123,7 +124,7 @@ function uuidv4() {
 const _c = (typeof window !== 'undefined' && window.OBSERVE_BRUM) || {};
 const _bool = (val, def = true) => val === undefined ? def : Boolean(val);
 
-// Query params redacted from URLs. One source for the default and the banner check.
+// Query params to redact from URLs. The default and the banner check share this list.
 const _DEFAULT_SCRUB_PARAMS = [
     'token', 'session', 'password', 'access_token', 'refresh_token',
     // OTel semconv default sensitive query keys.
@@ -137,11 +138,8 @@ const _DEFAULT_SCRUB_PARAMS = [
 // pointer*, mouse*, touch*, wheel, scroll, focus*) and resource events (load, error) stay
 // opt-in through user_interactions.event_names.
 const _DEFAULT_UI_EVENTS = [
-    // Pointer actions.
     'click', 'dblclick', 'auxclick', 'contextmenu',
-    // Forms.
     'submit', 'reset', 'change',
-    // Clipboard.
     'copy', 'cut', 'paste',
     // HTMLElement: invoker commands, popovers, <dialog> and <details>, interest invokers.
     'command', 'beforetoggle', 'toggle', 'interest', 'loseinterest',
@@ -231,11 +229,36 @@ const cfg = {
 
     trace_sample_rate: typeof _c.trace_sample_rate === 'number' ? Math.max(0, Math.min(1, _c.trace_sample_rate)) : 1.0,
 
+    // Export check. A network error that comes back within fast_fail_ms on any export means
+    // that something blocks the endpoint (ad blocker, DNS blocker, CORS, offline). Tracing then
+    // stops until the session changes, so no backend trace names a browser span that never
+    // arrives. A slower failure, a timeout or an HTTP error status counts as a working
+    // endpoint: the retry logic handles it. true, false, or { enabled, fast_fail_ms }.
+    export_check: (() => {
+        const e = _c.export_check;
+        const o = (e && typeof e === 'object') ? e : {};
+        const t = typeof o.fast_fail_ms === 'number' && isFinite(o.fast_fail_ms) ? o.fast_fail_ms : 1000;
+        return {
+            enabled:      (e && typeof e === 'object') ? _bool(o.enabled, true) : _bool(e, true),
+            fast_fail_ms: Math.max(1, Math.min(10000, t)),
+        };
+    })(),
+
+    // Cap on the life of one trace ID, in ms. Default 30 minutes. 0 or less turns the cap off.
+    // Clamped to 1 minute .. 24 hours. The 1-minute floor puts a rollover after the page_view
+    // failsafe (30s), so page_view is always over before a rollover.
+    trace_max_age_ms: (() => {
+        const v = _c.trace_max_age_ms;
+        if (typeof v !== 'number' || isNaN(v)) return 30 * 60 * 1000;
+        if (v <= 0) return 0;
+        return Math.max(60 * 1000, Math.min(24 * 60 * 60 * 1000, v));
+    })(),
+
     scrub_url_params:  Array.isArray(_c.scrub_url_params) ? _c.scrub_url_params : _DEFAULT_SCRUB_PARAMS,
     compress:          _bool(_c.compress, true),
 
     // Retry and backoff. Wraps each OTLP exporter to retry transient failures with
-    // exponential backoff and jitter. Honours Retry-After. enabled=false = single-shot.
+    // exponential backoff and jitter. Honours Retry-After. enabled=false sends once, with no retry.
     retry: (() => {
         const r = (_c.retry && typeof _c.retry === 'object') ? _c.retry : {};
         const num = (v, def, lo, hi) => {
@@ -327,8 +350,9 @@ function exportHeaders(signal) {
     return h;
 }
 
-// Exponential backoff with full jitter. OTel HTTP exporters do not retry, so this
-// class wraps them. Honours Retry-After.
+// Exponential backoff with full jitter. The agent removes the OTel retry layer (see
+// _wrapExportTransport), so this class is the one retry layer, with the retry.* settings.
+// Honours Retry-After.
 class RetryingExporter {
     constructor(inner, opts) {
         this._inner             = inner;
@@ -388,16 +412,10 @@ class RetryingExporter {
     }
 }
 
-// Best-effort Retry-After parsing. Returns null when no header is exposed.
+// The OTel transport parses Retry-After into retryInMillis. _wrapExportTransport puts it on
+// the error, because the OTel delegate passes the error on but drops retryInMillis.
 function _retryAfterMs(err) {
-    if (!err) return null;
-    const ra = err.headers && (err.headers.get ? err.headers.get('Retry-After') : err.headers['Retry-After'] || err.headers['retry-after']);
-    if (!ra) return null;
-    const asInt = parseInt(ra, 10);
-    if (!isNaN(asInt)) return Math.max(0, asInt) * 1000;
-    const asDate = Date.parse(ra);
-    if (!isNaN(asDate)) return Math.max(0, asDate - Date.now());
-    return null;
+    return err && typeof err.retryInMillis === 'number' ? Math.max(0, err.retryInMillis) : null;
 }
 
 function withRetry(exporter, signal) {
@@ -405,63 +423,143 @@ function withRetry(exporter, signal) {
     return new RetryingExporter(exporter, { ...cfg.retry, signal });
 }
 
-// The OTel JS browser platform ignores the `compression` option (Node-only). This
-// fetch transport replaces the default XHR transport and gzips post-serialise.
-const _RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
-function _gzipFetchTransport(url, headers) {
-    return {
-        send: async function(data, timeoutMillis) {
-            try {
-                let body = data;
-                const h = { ...headers };
+// The OTel exporter sends through RetryingTransport(FetchTransport). The OTel FetchTransport
+// handles the browser keepalive limits (64 KiB and 9 requests in total) and reads each
+// response body, which Chromium needs to give the keepalive allowance back. This wrapper
+// replaces only the RetryingTransport layer, so RetryingExporter is the one retry layer.
+// It adds what OTel does not do in the browser:
+//   1. gzip with CompressionStream, as the OTel `compression` option is Node-only.
+//   2. The result of each attempt for the export check (_noteExportOutcome).
+//   3. retryInMillis on the error (see _retryAfterMs).
+// The transport fields are internal to OTel. If they are not found, the default stays.
+function _wrapExportTransport(exp) {
+    const delegate = exp && exp._delegate;
+    const core = delegate && delegate._transport && delegate._transport._transport;
+    if (!core || typeof core.send !== 'function' || !core._parameters
+        || typeof core._parameters.headers !== 'function') return;
 
-                // During unload the event loop is stopping. Any await before fetch() drops
-                // the request, so skip compression and call fetch() synchronously with keepalive.
-                if (_isUnloading) {
-                    try { fetch(url, { method: 'POST', headers: h, body, keepalive: true }); } catch (_) {}
-                    return { status: 'success' };
-                }
+    // FetchTransport calls headers() synchronously at the start of send(), so the encoding
+    // set just before send() belongs to that request, also with exports in parallel.
+    const baseHeaders = core._parameters.headers;
+    let nextEncoding = null;
+    core._parameters.headers = () => {
+        const encoding = nextEncoding;
+        return Promise.resolve(baseHeaders()).then((h) => (encoding ? { ...h, 'Content-Encoding': encoding } : h));
+    };
 
-                if (typeof CompressionStream !== 'undefined') {
+    delegate._transport = {
+        async send(data, timeoutMillis) {
+            let body = data;
+            let encoding = null;
+            // During unload, the page can stop before the async compression ends, so the
+            // body goes out as it is.
+            if (cfg.compress && !_isUnloading && typeof CompressionStream !== 'undefined') {
+                try {
                     const cs = new CompressionStream('gzip');
                     const w = cs.writable.getWriter();
                     w.write(data);
                     w.close();
                     body = new Uint8Array(await new Response(cs.readable).arrayBuffer());
-                    h['Content-Encoding'] = 'gzip';
+                    encoding = 'gzip';
+                } catch (_) {
+                    body = data;
                 }
-                const ctrl = new AbortController();
-                const tid = setTimeout(() => ctrl.abort(), timeoutMillis);
-                try {
-                    const res = await fetch(url, { method: 'POST', headers: h, body, keepalive: true, signal: ctrl.signal });
-                    clearTimeout(tid);
-                    if (res.status >= 200 && res.status < 300) return { status: 'success' };
-                    if (_RETRYABLE_STATUS.has(res.status)) {
-                        const ra = res.headers.get('Retry-After');
-                        return { status: 'retryable', retryInMillis: ra ? parseFloat(ra) * 1000 : 0 };
-                    }
-                    return { status: 'failure', error: new Error(`HTTP ${res.status}`) };
-                } catch (e) {
-                    clearTimeout(tid);
-                    return { status: 'failure', error: e };
-                }
-            } catch (e) {
-                return { status: 'failure', error: e };
             }
+            const t0 = Date.now();
+            const startedUnloading = _isUnloading;
+            nextEncoding = encoding;
+            let pending;
+            try { pending = core.send(body, timeoutMillis); } finally { nextEncoding = null; }
+            const result = await pending;
+            // A network error comes back as a TypeError cause. A timeout is an AbortError.
+            // The browser cancels requests when the page goes away, and Chrome rejects them with
+            // a TypeError at once. That is not a block, so exports during unload do not count.
+            const cause = result && result.error && result.error.cause;
+            if (!startedUnloading && !_isUnloading) _noteExportOutcome(cause instanceof TypeError, Date.now() - t0);
+            if (result && result.status === 'retryable' && typeof result.retryInMillis === 'number') {
+                const error = result.error || new Error('Export failed with retryable status');
+                error.retryInMillis = result.retryInMillis;
+                return { ...result, error };
+            }
+            return result;
         },
-        shutdown() {},
+        shutdown() { return core.shutdown(); },
     };
 }
 
-// When cfg.compress is set, splices the gzip fetch transport over the default XHR one.
-function _mkOtlpExporter(ExporterClass, url, signal, contentType, extraConfig = {}) {
-    const headers = exportHeaders(signal);
-    const exp = new ExporterClass({ url, headers, ...extraConfig });
-    if (cfg.compress) {
-        exp._delegate._transport = _gzipFetchTransport(url, { ...headers, 'Content-Type': contentType });
-    }
+function _mkOtlpExporter(ExporterClass, url, signal, extraConfig = {}) {
+    const exp = new ExporterClass({ url, headers: exportHeaders(signal), ...extraConfig });
+    _wrapExportTransport(exp);
     return exp;
 }
+
+// Trace export gate (export_check). 'open' or 'closed'. The first export outcome of a
+// session, on any signal, sets the state. A later fast failure closes the gate. When closed,
+// new spans do not record, queued spans are dropped, and no traceparent goes out. The result
+// is kept as export_ok in the session entry, so later page loads in the same session start
+// closed, and a new session starts open with no result. Its first export decides again.
+// The first page load of a session sends traceparent before any result exists. If the
+// endpoint is blocked, the traces of that page can be incomplete in the backend.
+let _exportGate = 'open';
+
+function _saveExportResult(ok) {
+    _currentSessionId(); // makes sure that _sessionState is the current session
+    _sessionState.export_ok = ok;
+    _writeSessionState(_sessionState);
+}
+
+// Runs once tracing is set up. The session code must exist first.
+function _initExportGate() {
+    if (!cfg.traces || !cfg.export_check.enabled) return;
+    _currentSessionId();
+    if (_sessionState.export_ok === false) _exportGate = 'closed';
+}
+
+// Called by the export transport for each attempt. Only a network error that comes back
+// faster than fast_fail_ms is a failure. An HTTP answer or a timeout is a success.
+function _noteExportOutcome(networkError, elapsedMs) {
+    if (!cfg.traces || !cfg.export_check.enabled) return;
+    if (networkError && elapsedMs < cfg.export_check.fast_fail_ms) {
+        _exportGate = 'closed';
+        _saveExportResult(false);
+    } else {
+        _currentSessionId();
+        // First result of this session. A success does not reopen a closed gate.
+        if (typeof _sessionState.export_ok !== 'boolean') _saveExportResult(_exportGate === 'open');
+    }
+}
+
+// A new session gets a new check. The current page view stays as it is if it does not
+// record, but later page views and trace rollovers record again.
+function _onSessionRotated() {
+    if (!cfg.traces || !cfg.export_check.enabled) return;
+    _exportGate = 'open';
+}
+
+const _gatedSampler = (inner) => ({
+    shouldSample(...args) {
+        if (_exportGate === 'closed') return { decision: SamplingDecision.NOT_RECORD };
+        return inner.shouldSample(...args);
+    },
+    toString() { return `ExportGated{${inner.toString()}}`; },
+});
+
+// Baggage is held with traceparent: it travels with the same requests.
+const _gatedPropagator = (inner) => ({
+    inject(ctx, carrier, setter) { if (_exportGate === 'open') inner.inject(ctx, carrier, setter); },
+    extract(ctx, carrier, getter) { return inner.extract(ctx, carrier, getter); },
+    fields() { return inner.fields(); },
+});
+
+// Outermost exporter wrapper, so a closed gate also stops retries of queued spans.
+const _gatedExporter = (inner) => ({
+    export(items, resultCallback) {
+        if (_exportGate === 'open') inner.export(items, resultCallback);
+        else resultCallback({ code: ExportResultCode.SUCCESS });
+    },
+    shutdown()   { return inner.shutdown(); },
+    forceFlush() { return inner.forceFlush ? inner.forceFlush() : Promise.resolve(); },
+});
 
 // session.id: sessionStorage, with a 30-minute inactivity rollover.
 // page_view.id: a fresh UUID per SDK init.
@@ -482,7 +580,10 @@ function _readSessionState() {
         if (!obj || typeof obj !== 'object') return null;
         if (typeof obj.id !== 'string' || !obj.id) return null;
         if (typeof obj.last !== 'number' || !isFinite(obj.last)) return null;
-        return { id: obj.id, last: obj.last };
+        const state = { id: obj.id, last: obj.last };
+        // Export check result of this session (see export_check). Absent until the first export.
+        if (typeof obj.export_ok === 'boolean') state.export_ok = obj.export_ok;
+        return state;
     } catch (_) { return null; }
 }
 
@@ -492,30 +593,44 @@ function _writeSessionState(state) {
     } catch (_) { /* private mode or quota exceeded, ignored */ }
 }
 
+// Saves the activity timestamp. export_ok comes from storage, not memory: _saveExportResult
+// writes it at once, so storage holds the current value, and a value removed from storage
+// (for example in DevTools) stays removed.
+function _writeSessionActivity() {
+    const stored = _readSessionState();
+    if (stored && stored.id === _sessionState.id && typeof stored.export_ok === 'boolean') {
+        _sessionState.export_ok = stored.export_ok;
+    } else {
+        delete _sessionState.export_ok;
+    }
+    _writeSessionState(_sessionState);
+}
+
 function _currentSessionId() {
     const now = Date.now();
     if (!_sessionState) {
         _sessionState = _readSessionState();
     }
     if (!_sessionState || (now - _sessionState.last) > SESSION_TIMEOUT_MS) {
+        const rotated = !!_sessionState;
         _sessionState = { id: uuidv4(), last: now };
+        if (rotated) _onSessionRotated();
         _writeSessionState(_sessionState);
         _sessionPersistTs = now;
         return _sessionState.id;
     }
-    // Throttle persistence to avoid storage churn.
     _sessionState.last = now;
     if (now - _sessionPersistTs > SESSION_PERSIST_INTERVAL_MS) {
-        _writeSessionState(_sessionState);
+        _writeSessionActivity();
         _sessionPersistTs = now;
     }
     return _sessionState.id;
 }
 
-// Persist activity ts on hide or unload so a quick reopen continues the session.
+// Persist the activity timestamp on hide or unload, so a quick reopen continues the session.
 if (typeof window !== 'undefined') {
     const _flushSession = () => {
-        if (_sessionState) _writeSessionState(_sessionState);
+        if (_sessionState) _writeSessionActivity();
     };
     window.addEventListener('pagehide', _flushSession, { capture: true });
     if (typeof document !== 'undefined') {
@@ -536,8 +651,11 @@ const ATTR_PAGE_VIEW_SPAN_ID      = 'page_view.span_id';
 const ATTR_USER_INTERACTION_TRACE_ID = 'user_interaction.trace_id';
 // Seconds, as OTel semconv uses for durations. The span duration is the total time.
 const ATTR_PAGE_VIEW_VISIBLE_DURATION = 'page_view.visible_duration';
-// Why the page view ended: 'pagehide' (unload or bfcache) or 'route_change' (SPA).
+// Why the visit span ended: 'pagehide' (unload or bfcache), 'route_change' (SPA), or
+// 'trace_rollover' (trace_max_age_ms reached, a new visit span continues the page view).
 const ATTR_PAGE_VIEW_END_REASON       = 'page_view.end_reason';
+// Position of a page_view_continuation span in its page view: 1 for the first rollover.
+const ATTR_PAGE_VIEW_TRACE_SEGMENT    = 'page_view.trace_segment';
 
 // Static entity attrs per OTel semconv. Per-signal attrs (session.id, url.*,
 // client.address, network.connection.type) come from the identity processors.
@@ -656,8 +774,6 @@ if (cfg.client_ip.enabled) {
     if (cached) _setClientAddress(cached);
 }
 
-// OTel semconv version this SDK aligns to. Carried as the OTLP resource schema_url.
-const OTEL_SCHEMA_URL = 'https://opentelemetry.io/schemas/1.43.0';
 
 // Traces and logs resource: SDK defaults, browser.* detector, then static attrs (win conflicts).
 const resource = defaultResource()
@@ -766,7 +882,7 @@ function scrubUrl(url) {
 // normalisation. Spec: https://opentelemetry.io/docs/specs/semconv/http/http-spans/#name
 function resolveRoute(url, path) {
     try {
-        // Callers pass a parsed pathname to avoid a second parse. Absent = parse here with the page base.
+        // Callers pass a parsed pathname to avoid a second parse. When absent, parse against the page URL.
         if (path == null) {
             path = new URL(
                 url,
@@ -808,7 +924,9 @@ function _publishTraceparentMeta() {
 // User-interaction trace state. The stock plugin records the interactions. The agent only
 // chooses the parent and trace of each interaction span (see _uiTracerProvider).
 //   _uiSpans: every span the plugin starts.
-//   _uiTraceToPageView: interaction trace ID to the page_view span context it belongs to.
+//   _uiTraceToPageView: interaction trace ID to { pageView, root }. pageView is the span
+//     context of the page_view span. root is the span context of the performance root of the
+//     same trace segment: page_view, or a page_view_continuation span after a rollover.
 //     Bounded, oldest entry first out.
 //   _uiTraceId: pre-spun interaction trace ID of the current page view, or null.
 const _UI_SPAN_TYPE       = 'user_interaction';
@@ -838,29 +956,29 @@ function _inInteraction(ctx) {
     return !!s && (_uiSpans.has(s) || _uiTraceToPageView.has(s.spanContext().traceId));
 }
 
-// trace: 'separate'. Pre-spins one interaction trace ID per page view (init, SPA route
-// change, bfcache restore) and puts it on page_view as user_interaction.trace_id. Every
-// interaction on that page view uses this trace ID. With no interaction, nothing else
-// is sent, and the ID on page_view names a trace that does not exist.
-// An unsampled page_view gets no ID, so interactions become non-recording children of it.
-function _spinUiTrace() {
+// trace: 'separate'. Pre-spins one interaction trace ID per trace segment (page view
+// start, SPA route change, bfcache restore, trace rollover) and puts it on the segment
+// root (page_view or page_view_continuation) as user_interaction.trace_id. Every
+// interaction in that segment uses this trace ID. The page_visit span is always in it.
+// An unsampled root gets no ID, so interactions become non-recording children of it.
+function _spinUiTrace(root) {
     _uiTraceId = null;
     if (!cfg.user_interactions.enabled || cfg.user_interactions.trace !== 'separate') return;
-    if (!_pageViewSpan) return;
-    const pvSc = _pageViewSpan.spanContext();
-    if ((pvSc.traceFlags & TraceFlags.SAMPLED) !== TraceFlags.SAMPLED) return;
+    if (!root || !_pageViewSpan) return;
+    const rootSc = root.spanContext();
+    if ((rootSc.traceFlags & TraceFlags.SAMPLED) !== TraceFlags.SAMPLED) return;
     _uiTraceId = _randomIds.generateTraceId();
-    _uiTraceToPageView.set(_uiTraceId, pvSc);
+    _uiTraceToPageView.set(_uiTraceId, { pageView: _pageViewSpan.spanContext(), root: rootSc });
     if (_uiTraceToPageView.size > _UI_TRACE_MAP_MAX) {
         _uiTraceToPageView.delete(_uiTraceToPageView.keys().next().value);
     }
-    _pageViewSpan.setAttribute(ATTR_USER_INTERACTION_TRACE_ID, _uiTraceId);
+    root.setAttribute(ATTR_USER_INTERACTION_TRACE_ID, _uiTraceId);
 }
 
 // Wraps the tracer of the user-interaction plugin. The plugin has no parent option, so
 // this sets the parent and nothing else. Nested events of one interaction keep their parent.
-//   separate:  a root span in the pre-spun trace, with a span link to page_view.
-//   page_view: parent is the current page_view.
+//   separate:  a root span in the pre-spun trace, with a span link to the segment root.
+//   page_view: parent is the segment root (page_view, or the continuation after a rollover).
 //   No page_view (split, stock): each interaction is the root of its own trace.
 function _uiTracer(inner) {
     return {
@@ -870,14 +988,18 @@ function _uiTracer(inner) {
             let span;
             if (_inInteraction(active)) {
                 span = inner.startSpan(name, opts, active);
-            } else if (_uiTraceId) {
-                const pvSc = _uiTraceToPageView.get(_uiTraceId);
-                if (pvSc) opts.links = [...(options.links || []), { context: pvSc }];
-                _nextRootTraceId = _uiTraceId;
-                try { span = inner.startSpan(name, opts, ROOT_CONTEXT); }
-                finally { _nextRootTraceId = null; }
             } else {
-                span = inner.startSpan(name, opts, _pageViewCtx || ROOT_CONTEXT);
+                // A new interaction starts in the current segment, so roll over first if due.
+                _checkTraceAge();
+                if (_uiTraceId) {
+                    const seg = _uiTraceToPageView.get(_uiTraceId);
+                    if (seg) opts.links = [...(options.links || []), { context: seg.root }];
+                    _nextRootTraceId = _uiTraceId;
+                    try { span = inner.startSpan(name, opts, ROOT_CONTEXT); }
+                    finally { _nextRootTraceId = null; }
+                } else {
+                    span = inner.startSpan(name, opts, _pageViewCtx || ROOT_CONTEXT);
+                }
             }
             _uiSpans.add(span);
             return span;
@@ -886,15 +1008,18 @@ function _uiTracer(inner) {
     };
 }
 
-// Time on page. One INTERNAL span per page view, next to the interaction spans: a root
-// span in the pre-spun interaction trace (trace: 'separate'), or a child of page_view
+// Time on page. One INTERNAL span per trace segment, next to the interaction spans: a root
+// span in the pre-spun interaction trace (trace: 'separate'), or a child of the segment root
 // (trace: 'page_view'). It starts with page_view and ends when the page view ends, so its
-// duration is the total time on the page. page_view.visible_duration leaves out the time
-// the tab was hidden. Span name is "visit {route}", the {verb} {target} form of GET /path.
+// duration is the total time on the page. A trace rollover ends it early with end_reason
+// 'trace_rollover' and starts a new one, so the sum over one page_view.id is the time on
+// page. page_view.visible_duration leaves out the time the tab was hidden. The span name is
+// "visit {route}", the {verb} {target} form of GET /path.
 // A browser that discards a hidden tab without pagehide loses the span, as it loses any
 // open span.
 const _VISIT_SPAN_TYPE = 'page_visit';
 let _visit = null; // { span, visibleMs, visibleSince }
+let _pvRoute = '/'; // normalised route of the current page view, for visit and continuation names
 
 const _isVisible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden';
 
@@ -908,8 +1033,8 @@ function _startVisit(path, startTime) {
     };
     let span;
     if (_uiTraceId) {
-        const pvSc = _uiTraceToPageView.get(_uiTraceId);
-        if (pvSc) opts.links = [{ context: pvSc }];
+        const seg = _uiTraceToPageView.get(_uiTraceId);
+        if (seg) opts.links = [{ context: seg.root }];
         _nextRootTraceId = _uiTraceId;
         try { span = _tracer.startSpan(`visit ${path}`, opts, ROOT_CONTEXT); }
         finally { _nextRootTraceId = null; }
@@ -948,6 +1073,75 @@ if (typeof document !== 'undefined') {
     }, { capture: true });
 }
 
+// Trace age cap (trace_max_age_ms, unified mode only). A trace segment is the time one
+// performance trace and its paired interaction trace are current. The first segment's root
+// is page_view. At the cap the agent rolls over:
+//   1. Ends the visit span (end_reason 'trace_rollover') and the previous continuation span.
+//   2. Starts a page_view_continuation span: an INTERNAL root span in a new trace, with a
+//      span link to page_view and the same page_view.id. _pageViewCtx moves to it, so later
+//      fetch, XHR, logs and interactions (trace: 'page_view') go into the new trace.
+//   3. trace: 'separate': pre-spins a new interaction trace, paired with the continuation.
+//   4. Starts a new visit span in the new segment.
+// Split and stock modes have no long-lived trace (each request or interaction is its own
+// root), so there is nothing to roll over. A timer triggers the rollover. Browsers throttle
+// timers in hidden tabs, so each entry point also checks the age (see _checkTraceAge).
+const _CONTINUATION_SPAN_TYPE = 'page_view_continuation';
+let _segmentSpan    = null; // current page_view_continuation span, or null in the first segment
+let _segmentIndex   = 0;
+let _segmentStart   = 0;    // ms epoch the current segment started, 0 when no cap is armed
+let _rolloverTimer  = null;
+
+function _startTraceAgeCap(start) {
+    _stopTraceAgeCap();
+    if (!cfg.trace_max_age_ms || !_pageViewSpan) return;
+    _segmentStart  = start;
+    _rolloverTimer = setTimeout(_rolloverTrace, Math.max(0, start + cfg.trace_max_age_ms - Date.now()));
+}
+
+function _stopTraceAgeCap() {
+    if (_rolloverTimer) { clearTimeout(_rolloverTimer); _rolloverTimer = null; }
+    _segmentStart = 0;
+}
+
+// Cheap enough for every fetch, XHR, log and interaction: one Date.now() comparison.
+function _checkTraceAge() {
+    if (_segmentStart && Date.now() - _segmentStart >= cfg.trace_max_age_ms) _rolloverTrace();
+}
+
+function _endTraceSegment() {
+    if (!_segmentSpan) return;
+    const s = _segmentSpan;
+    _segmentSpan = null;
+    try { s.end(); } catch (_) {}
+}
+
+function _rolloverTrace() {
+    if (!_segmentStart || !_tracer || !_pageViewSpan) return;
+    const now = Date.now();
+    _endVisit('trace_rollover');
+    _endTraceSegment();
+    const pvSc = _pageViewSpan.spanContext();
+    _segmentIndex += 1;
+    const span = _tracer.startSpan(`continue ${_pvRoute}`, {
+        kind:       SpanKind.INTERNAL,
+        startTime:  now,
+        links:      [{ context: pvSc }],
+        attributes: {
+            [ATTR_BROWSER_SPAN_TYPE]:       _CONTINUATION_SPAN_TYPE,
+            [ATTR_PAGE_VIEW_TRACE_ID]:      pvSc.traceId,
+            [ATTR_PAGE_VIEW_SPAN_ID]:       pvSc.spanId,
+            [ATTR_PAGE_VIEW_TRACE_SEGMENT]: _segmentIndex,
+        },
+    }, ROOT_CONTEXT);
+    // Not force-closed with the load subtree. The next rollover or the end of the page view closes it.
+    _openSpans.delete(span);
+    _segmentSpan = span;
+    _pageViewCtx = trace.setSpan(ROOT_CONTEXT, span);
+    _spinUiTrace(span);
+    _startVisit(_pvRoute, now);
+    _startTraceAgeCap(now);
+}
+
 const _uiTracerProvider = {
     getTracer(name, version, options) {
         return _uiTracer(_tracerProvider.getTracer(name, version, options));
@@ -960,10 +1154,10 @@ const _identitySpanProcessor = {
     onStart(span) {
         _injectPerSignalAttrs(span);
         // A span in a separate interaction trace names the page_view trace it came from.
-        const pv = _uiTraceToPageView.get(span.spanContext().traceId);
-        if (pv) {
-            span.setAttribute(ATTR_PAGE_VIEW_TRACE_ID, pv.traceId);
-            span.setAttribute(ATTR_PAGE_VIEW_SPAN_ID,  pv.spanId);
+        const seg = _uiTraceToPageView.get(span.spanContext().traceId);
+        if (seg) {
+            span.setAttribute(ATTR_PAGE_VIEW_TRACE_ID, seg.pageView.traceId);
+            span.setAttribute(ATTR_PAGE_VIEW_SPAN_ID,  seg.pageView.spanId);
         }
     },
     onEnd() {},
@@ -997,7 +1191,7 @@ const _openSpanTracker = {
 };
 
 // Marker on spans kept for context and timing but not exported. Drops document-load
-// resourceFetch spans for fetch or XHR URLs (they duplicate the network-instr span).
+// resourceFetch spans for fetch or XHR URLs (they duplicate the network instrumentation span).
 const _DROP_ATTR = 'brum.internal.drop';
 
 // Wraps an exporting processor so _DROP_ATTR spans are not exported. onStart still
@@ -1023,7 +1217,7 @@ const RED_CALLS_METRIC    = 'traces.span.metrics.calls';
 const RED_DURATION_METRIC = 'traces.span.metrics.duration';
 
 // Dimensions on the .summary streams: the connector's implicit set plus
-// observe.status_code. Drops otel.status_description and server.address (high card).
+// observe.status_code. Drops otel.status_description and server.address (high cardinality).
 const _RED_SUMMARY_DIMS = ['span.name', 'span.kind', 'otel.status_code', 'observe.status_code'];
 
 // Metric Views for the RED streams. Both full-stream views are explicit: the SDK uses
@@ -1058,7 +1252,7 @@ function _redViews() {
 }
 
 const _mkMetricReader = () => new PeriodicExportingMetricReader({
-    exporter: withRetry(_mkOtlpExporter(OTLPMetricExporter, METRICS_URL, 'metrics', 'application/json', { temporalityPreference: 0 /* DELTA */ }), 'metrics'),
+    exporter: withRetry(_mkOtlpExporter(OTLPMetricExporter, METRICS_URL, 'metrics', { temporalityPreference: 0 /* DELTA */ }), 'metrics'),
     exportIntervalMillis: 30000,
 });
 
@@ -1146,7 +1340,7 @@ if (_redMeterProvider) {
         const kind = _SPAN_KIND_NAMES[span.kind];
         if (!kind || _kinds.indexOf(kind) < 0) return;
 
-        // filter/drop_long_spans: one stuck span wrecks the duration percentiles.
+        // filter/drop_long_spans: one stuck span distorts the duration percentiles.
         const d = span.duration || [0, 0];
         const durationMs = d[0] * 1e3 + d[1] / 1e6;
         if (durationMs > _maxMs) return;
@@ -1190,7 +1384,6 @@ if (_redMeterProvider) {
     }
 }
 
-// Read-only span processor.
 const _spanMetricsProcessor = {
     onStart() {},
     onEnd(span) { if (_recordSpanMetrics) _recordSpanMetrics(span); },
@@ -1203,6 +1396,7 @@ let _tracer         = null;
 let _pageViewSpan   = null;
 let _pageViewCtx    = null;
 let _pageViewEnded  = false;
+let _unregisterSpaNav = null; // test suite only, see unregisterInstrumentations
 let _isUnloading    = false; // set on pagehide: skips async gzip so fetch fires before the event loop stops
 
 if (cfg.traces) {
@@ -1210,7 +1404,7 @@ if (cfg.traces) {
     // its own entry so it sees every span, exported or not.
     _tracerProvider = new TracerProvider({
         resource,
-        sampler: new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(cfg.trace_sample_rate) }),
+        sampler: _gatedSampler(new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(cfg.trace_sample_rate) })),
         idGenerator: _idGenerator,
         spanProcessors: [
             _identitySpanProcessor,
@@ -1218,7 +1412,7 @@ if (cfg.traces) {
             _spanMetricsProcessor,
             // sdk-trace 3.x takes a single options object, so the exporter is a named field.
             _dropFilterProcessor(new BatchSpanProcessor({
-                exporter: withRetry(_mkOtlpExporter(OTLPTraceExporter, TRACE_URL, 'traces', 'application/json'), 'traces'),
+                exporter: _gatedExporter(withRetry(_mkOtlpExporter(OTLPTraceExporter, TRACE_URL, 'traces'), 'traces')),
                 scheduledDelayMillis: 1000, maxExportBatchSize: 64, maxQueueSize: 2048, exportTimeoutMillis: 30000,
             })),
         ],
@@ -1227,11 +1421,12 @@ if (cfg.traces) {
     const _contextManager = new ZoneContextManager();
     _contextManager.enable();
     context.setGlobalContextManager(_contextManager);
-    propagation.setGlobalPropagator(new CompositePropagator({
+    propagation.setGlobalPropagator(_gatedPropagator(new CompositePropagator({
         propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
-    }));
+    })));
     trace.setGlobalTracerProvider(_tracerProvider);
     _tracer = trace.getTracer(cfg.service_name);
+    _initExportGate();
 }
 
 let _loggerProvider = null;
@@ -1243,8 +1438,8 @@ if (cfg.logs) {
             _identityLogRecordProcessor,
             // sdk-logs takes a single options object, so the exporter is a named field.
             new BatchLogRecordProcessor({
-                exporter: withRetry(_mkOtlpExporter(OTLPLogExporter, LOGS_URL, 'logs', 'application/json'), 'logs'),
-                // Default 5s delay makes a single console.log wait 5s. Lower to ~1s, keep a batch ceiling.
+                exporter: withRetry(_mkOtlpExporter(OTLPLogExporter, LOGS_URL, 'logs'), 'logs'),
+                // The default 5s delay holds a single console.log for 5s. Use 1s, with a batch size ceiling.
                 scheduledDelayMillis: 1000,
                 maxExportBatchSize:   64,
                 maxQueueSize:         2048,
@@ -1295,8 +1490,11 @@ if (cfg.traces && cfg.trace_mode === 'unified') {
         _pageViewSpan.setStatus({ code: SpanStatusCode.ERROR });
     }
     _pageViewCtx = trace.setSpan(context.active(), _pageViewSpan);
-    _spinUiTrace();
+    _pvRoute = _pvPath;
+    _spinUiTrace(_pageViewSpan);
     _startVisit(_pvPath, _pvStart);
+    // Age counts from navigation start, the start of page_view.
+    _startTraceAgeCap(_pvStart);
     if (typeof window !== 'undefined') {
         // Flushes traces, logs, and metrics. Callers (_endPageView, pagehide) end their
         // spans first, so the RED data points exist before this DELTA flush runs.
@@ -1322,7 +1520,6 @@ if (cfg.traces && cfg.trace_mode === 'unified') {
             _flushSignals();
         };
 
-        // Failsafe backstop for every mode.
         _failsafeTimer = setTimeout(_endPageView, _PAGE_VIEW_FAILSAFE_MS);
 
         if (cfg.dom_elements) {
@@ -1338,7 +1535,7 @@ if (cfg.traces && cfg.trace_mode === 'unified') {
             }
         }
 
-        // pagehide = definitive unload. Always close open spans and flush, even if already ended.
+        // pagehide is the definitive unload. Always close open spans and flush, even when page_view ended.
         window.addEventListener('pagehide', () => {
             _isUnloading = true;
             if (_failsafeTimer) { clearTimeout(_failsafeTimer); _failsafeTimer = null; }
@@ -1348,6 +1545,9 @@ if (cfg.traces && cfg.trace_mode === 'unified') {
             }
             // After page_view, so the visit ends at or after it.
             _endVisit('pagehide');
+            _endTraceSegment();
+            // bfcache restore re-arms the cap in _reopenPageView.
+            _stopTraceAgeCap();
             _openSpans.forEach(s => { try { s.end(); } catch (_) {} });
             _openSpans.clear();
             _flushSignals();
@@ -1363,19 +1563,27 @@ if (cfg.traces && cfg.trace_mode === 'unified') {
             if (event.persisted) _reopenPageView();
         }, { capture: true });
 
-        // SPA route tracking: patch pushState and listen for popstate and hashchange, so each
-        // soft-nav mints a fresh page_view span. replaceState is excluded (not a true nav).
-        // Soft-navs emit no new resource spans, but fetch and XHR still parent under page_view.
-        if (cfg.spa_routes && typeof history !== 'undefined') {
-            const _onSpaNav = () => setTimeout(_reopenPageView, 0);
-            const _origPushState = history.pushState.bind(history);
-            history.pushState = function (...args) {
-                const ret = _origPushState(...args);
-                _onSpaNav();
-                return ret;
+        // SPA route tracking: each soft navigation from the OTel NavigationInstrumentation
+        // mints a fresh page_view span. It reports a change only when the URL changes. A
+        // replace is not a new page. The page load event has no type, and page_view exists.
+        // This logger provider only reads the events, so it needs no logs signal. Soft-navs
+        // emit no new resource spans, but fetch and XHR still parent under page_view.
+        if (cfg.spa_routes) {
+            const _spaNavLoggerProvider = {
+                getLogger() {
+                    return {
+                        emit(record) {
+                            const type = record && record.attributes && record.attributes['browser.navigation.type'];
+                            if (type && type !== 'replace') setTimeout(_reopenPageView, 0);
+                        },
+                    };
+                },
             };
-            window.addEventListener('popstate',   _onSpaNav, { capture: true });
-            window.addEventListener('hashchange', _onSpaNav, { capture: true });
+            try {
+                const instr = new NavigationInstrumentation();
+                instr.enable({ loggerProvider: _spaNavLoggerProvider });
+                _unregisterSpaNav = () => instr.disable();
+            } catch (_) {}
         }
     }
 }
@@ -1383,12 +1591,17 @@ if (cfg.traces && cfg.trace_mode === 'unified') {
 // Bridge for api.js: exposes page context, session and page_view IDs, and version.
 if (typeof window !== 'undefined') {
     window.__ogm = {
-        get withPageContext() { return _pageViewCtx ? (fn) => context.with(_pageViewCtx, fn) : (fn) => fn(); },
+        get withPageContext() {
+            _checkTraceAge();
+            return _pageViewCtx ? (fn) => context.with(_pageViewCtx, fn) : (fn) => fn();
+        },
         endPageView: () => {
             try { if (_pageViewSpan) _pageViewSpan.end(); } catch (_) {}
         },
         get sessionId()  { return _currentSessionId(); },
         get pageViewId() { return _pageViewId; },
+        // 'open' or 'closed'. See export_check.
+        get traceExport() { return _exportGate; },
         get pageViewTraceId() {
             try { return _pageViewSpan ? _pageViewSpan.spanContext().traceId : undefined; }
             catch (_) { return undefined; }
@@ -1401,6 +1614,9 @@ if (typeof window !== 'undefined') {
         _internal: {
             dropFilterProcessor: _dropFilterProcessor,
             DROP_ATTR: _DROP_ATTR,
+            traceMaxAgeMs: cfg.trace_max_age_ms,
+            // Forces a trace rollover now, as if trace_max_age_ms elapsed.
+            rolloverTrace: () => _rolloverTrace(),
         },
     };
 }
@@ -1410,6 +1626,8 @@ function _reopenPageView() {
     if (!cfg.traces || !_tracer) return;
     // SPA route change. After a bfcache restore, pagehide already ended the visit.
     _endVisit('route_change');
+    _endTraceSegment();
+    _segmentIndex = 0;
     // End the previous span if still open (SPA nav). bfcache already closed it on pagehide.
     if (!_pageViewEnded && _pageViewSpan) {
         _pageViewEnded = true;
@@ -1425,7 +1643,6 @@ function _reopenPageView() {
     }
     try { if (_tracerProvider) _tracerProvider.forceFlush(); } catch (_) {}
     try { if (_loggerProvider) _loggerProvider.forceFlush(); } catch (_) {}
-    // Refresh URL per-signal attrs to current location.
     for (const k in _pageUrlAttrs) delete _pageUrlAttrs[k];
     if (typeof window !== 'undefined' && window.location) {
         const loc = window.location;
@@ -1456,9 +1673,12 @@ function _reopenPageView() {
     });
     _pageViewCtx  = trace.setSpan(context.active(), _pageViewSpan);
     _pageViewEnded = false;
+    _pvRoute = _pvPath;
     // New page view, new interaction trace (SPA route change or bfcache restore).
-    _spinUiTrace();
+    _spinUiTrace(_pageViewSpan);
     _startVisit(_pvPath, _pvStart);
+    // New page view, new trace: the age cap restarts.
+    _startTraceAgeCap(_pvStart);
     // Refresh traceparent meta for the new trace (document-load does not re-run here).
     _publishTraceparentMeta();
 }
@@ -1474,7 +1694,7 @@ const otlpIgnore = [/\/v1\/(traces|metrics|logs)/];
 if (cfg.client_ip && cfg.client_ip.enabled && cfg.client_ip.trace_url) {
     try {
         otlpIgnore.push(new RegExp(cfg.client_ip.trace_url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    } catch (_) { /* invalid URL, skipped: the probe just stays instrumented */ }
+    } catch (_) { /* invalid URL: the probe stays instrumented */ }
 }
 
 // Expose the real ignore list to the test suite (see the _internal note above).
@@ -1483,68 +1703,139 @@ if (typeof window !== 'undefined' && window.__ogm && window.__ogm._internal) {
     window.__ogm._internal.unregisterInstrumentations = () => {
         _unregisterInstr.forEach(fn => fn());
         _eventInstr.forEach(i => { try { i.disable(); } catch (_) {} });
+        if (_unregisterSpaNav) _unregisterSpaNav();
     };
 }
 
 // load_timing 'events' replaces the document-load spans with timing events (see below).
 const _useStockDocLoad = cfg.dom_elements && cfg.load_timing === 'spans';
 
-const _fetchHook = (span /*, request, response */) => {
-    // fetch and XHR instrumentation still populates its base attrs under legacy keys
-    // (http.url and http.method). Read them as input and emit stable semconv keys.
-    const attrs  = span.attributes || {};
-    const url    = attrs[ATTR_URL_FULL] || attrs['http.url'];
-    const method = attrs[ATTR_HTTP_REQUEST_METHOD] || attrs['http.method'];
-    if (typeof url === 'string') {
-        const scrubbed = scrubUrl(url);
-        if (scrubbed !== url) {
-            if ('http.url' in attrs) span.setAttribute('http.url', scrubbed);
-            span.setAttribute(ATTR_URL_FULL, scrubbed);
+// The semconv URL redaction (credentials and signature parameters) that the deprecated
+// contrib fetch and XHR instrumentations applied by default. The upstream modules apply
+// none, so the agent keeps it for the same url.full.
+// https://opentelemetry.io/docs/specs/semconv/registry/attributes/url/
+const _SEMCONV_REDACT_PARAMS = ['sig', 'Signature', 'AWSAccessKeyId', 'X-Goog-Signature',
+    'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token'];
+function _redactUrl(url) {
+    let u;
+    try { u = new URL(url); } catch (_) { return url; }
+    let redacted = false;
+    if (u.username || u.password) {
+        u.username = 'REDACTED';
+        u.password = 'REDACTED';
+        redacted = true;
+    }
+    if (u.search.length > 1) {
+        let changed = false;
+        const pairs = u.search.slice(1).split('&').map((pair) => {
+            const i = pair.indexOf('=');
+            const key = i === -1 ? pair : pair.slice(0, i);
+            let name = key;
+            try { name = decodeURIComponent(key.replace(/\+/g, ' ')); } catch (_) {}
+            if (_SEMCONV_REDACT_PARAMS.indexOf(name) < 0) return pair;
+            changed = true;
+            return `${key}=REDACTED`;
+        });
+        if (changed) {
+            u.search = `?${pairs.join('&')}`;
+            redacted = true;
         }
+    }
+    return redacted ? u.href : url;
+}
+
+// The instrumentations set url.full (through sanitizeUrl), server.address and server.port.
+// This hook renames the span and adds url.template.
+const _fetchHook = (span /*, request, response */) => {
+    const attrs  = span.attributes || {};
+    const url    = attrs[ATTR_URL_FULL];
+    const method = attrs[ATTR_HTTP_REQUEST_METHOD];
+    if (typeof url === 'string') {
         let parsedPath = null;
-        try {
-            const u = new URL(url);
-            parsedPath = u.pathname;
-            span.setAttribute(ATTR_SERVER_ADDRESS, u.hostname);
-            if (u.port) span.setAttribute(ATTR_SERVER_PORT, parseInt(u.port, 10));
-        } catch (_) {}
+        try { parsedPath = new URL(url).pathname; } catch (_) {}
 
         // Rename off the OTel default (a full URL means high cardinality) to {method} {target}.
         // https://opentelemetry.io/docs/specs/semconv/http/http-spans/#name
-        // Reuse the pathname parsed just above. resolveRoute re-parses with the
-        // page base only when that parse threw (a relative fetch URL).
+        // resolveRoute re-parses with the page base only when that parse threw (a relative URL).
         const tmpl = resolveRoute(url, parsedPath);
         span.updateName(clientSpanName(method, tmpl));
         if (tmpl) span.setAttribute(ATTR_URL_TEMPLATE, tmpl);
-        if (method) span.setAttribute(ATTR_HTTP_REQUEST_METHOD, method);
     }
 };
 
 // Per-request timing events (DNS, TCP, TLS) bloat span payloads, and page_view plus CWV
-// metrics already cover timing, so suppress them across all network instrumentations.
+// metrics already cover timing, so document-load suppresses them. The upstream fetch and
+// XHR modules add no such events.
 const _ignoreNetworkEvents = true;
 
-// Shared config for the fetch and XHR instrumentations (identical settings).
 const _netInstrOptions = {
-    enabled: cfg.network_requests,
     ignoreUrls: otlpIgnore,
-    ignoreNetworkEvents: _ignoreNetworkEvents,
+    sanitizeUrl: (url) => scrubUrl(_redactUrl(url)),
     applyCustomAttributesOnSpan: _fetchHook,
 };
 
 // Unregister functions from registerInstrumentations, exposed to the test suite only.
 const _unregisterInstr = [];
 
+// Size and cache data from the Resource Timing entry of a resourceFetch span. The keys match
+// the upstream ResourceTimingInstrumentation events. A cross-origin resource without a
+// Timing-Allow-Origin header reports 0 for every size, so its cache state stays unknown.
+function _setResourceTimingAttrs(span, r) {
+    const num = (v) => (typeof v === 'number' && isFinite(v) ? v : undefined);
+    const transfer = num(r.transferSize);
+    const decoded  = num(r.decodedBodySize);
+    span.setAttributes({
+        'browser.resource_timing.initiator_type':    r.initiatorType || undefined,
+        'browser.resource_timing.transfer_size':     transfer,
+        'browser.resource_timing.encoded_body_size': num(r.encodedBodySize),
+        'browser.resource_timing.decoded_body_size': decoded,
+        // Chromium only: 'cache', 'navigational-prefetch', or '' for the network.
+        'browser.resource_timing.delivery_type':     typeof r.deliveryType === 'string' ? r.deliveryType : undefined,
+        // 0 means unknown (unsupported, or cross-origin without CORS).
+        [ATTR_HTTP_RESPONSE_STATUS_CODE]:            num(r.responseStatus) > 0 ? r.responseStatus : undefined,
+    });
+    // A local cache hit transfers nothing but has a body. Bytes on the wire mean no cache hit.
+    let cacheHit;
+    if (r.deliveryType === 'cache') cacheHit = true;
+    else if (transfer > 0) cacheHit = false;
+    else if (transfer === 0 && decoded > 0) cacheHit = true;
+    if (cacheHit !== undefined) span.setAttribute('browser.resource_timing.cache_hit', cacheHit);
+}
+
+// document-load starts every span as INTERNAL and has no option for the kind. documentFetch
+// and resourceFetch each record one HTTP request, so they start as CLIENT here. The kind
+// must be set at start, because the sampler and the span processors read it then.
+// documentLoad covers the whole page load, not one request, so it stays INTERNAL.
+const _DOC_LOAD_CLIENT_SPANS = new Set(['documentFetch', 'resourceFetch']);
+const _docLoadTracerProvider = {
+    getTracer(name, version, options) {
+        const inner = _tracerProvider.getTracer(name, version, options);
+        return {
+            startSpan(spanName, opts = {}, ctx) {
+                if (!_DOC_LOAD_CLIENT_SPANS.has(spanName)) return inner.startSpan(spanName, opts, ctx);
+                const attributes = { ...opts.attributes };
+                // resourceFetch gets server.address from its URL in applyCustomAttributesOnSpan.
+                if (spanName === 'documentFetch' && typeof window !== 'undefined' && window.location) {
+                    attributes[ATTR_SERVER_ADDRESS] = window.location.hostname;
+                    if (window.location.port) attributes[ATTR_SERVER_PORT] = parseInt(window.location.port, 10);
+                }
+                return inner.startSpan(spanName, { ...opts, kind: SpanKind.CLIENT, attributes }, ctx);
+            },
+            startActiveSpan(...args) { return inner.startActiveSpan(...args); },
+        };
+    },
+};
+
 if (cfg.traces) {
-    const _registerInstr = () => _unregisterInstr.push(registerInstrumentations({
-        instrumentations: [
-            getWebAutoInstrumentations({
-                '@opentelemetry/instrumentation-document-load': {
+    const _registerInstr = () => {
+        if (_useStockDocLoad) {
+            _unregisterInstr.push(registerInstrumentations({
+                tracerProvider:  _docLoadTracerProvider,
+                instrumentations: [new DocumentLoadInstrumentation({
                     ignoreNetworkEvents: _ignoreNetworkEvents,
                     // Separate flag from ignoreNetworkEvents: suppresses the paint events
                     // (firstPaint and firstContentfulPaint) added to the documentLoad span.
                     ignorePerformancePaintEvents: _ignoreNetworkEvents,
-                    enabled: _useStockDocLoad,
                     applyCustomAttributesOnSpan: {
                         resourceFetch: (span, resource) => {
                             // document-load emits a resourceFetch span per resource timing
@@ -1560,23 +1851,29 @@ if (cfg.traces) {
                                 span.setAttribute(ATTR_SERVER_ADDRESS, u.hostname);
                                 if (u.port) span.setAttribute(ATTR_SERVER_PORT, parseInt(u.port, 10));
                             } catch (_) {}
+                            _setResourceTimingAttrs(span, resource);
                         },
                     },
-                },
-                // Registered on its own below, with the _uiTracerProvider wrapper.
-                '@opentelemetry/instrumentation-user-interaction': { enabled: false },
-                '@opentelemetry/instrumentation-fetch': { ..._netInstrOptions },
-                '@opentelemetry/instrumentation-xml-http-request': { ..._netInstrOptions },
-            }),
-        ],
-    }));
+                })],
+            }));
+        }
+        // Upstream modules: enable() with no deps uses the global tracer provider and propagator.
+        if (cfg.network_requests) {
+            for (const Instr of [FetchInstrumentation, XhrInstrumentation]) {
+                try {
+                    const instr = new Instr({ ..._netInstrOptions });
+                    instr.enable();
+                    _unregisterInstr.push(() => instr.disable());
+                } catch (_) {}
+            }
+        }
+    };
 
     // document-load parents its subtree only off <meta name="traceparent"> (it ignores the
     // active context). Publish page_view's context there so the load subtree nests under it.
     // Must run before the instrumentation's _collectPerformance reads the meta.
     _publishTraceparentMeta();
 
-    // Register within page_view context (unified). Otherwise, register at root.
     if (cfg.trace_mode === 'unified' && _pageViewCtx) {
         context.with(_pageViewCtx, _registerInstr);
     } else {
@@ -1612,28 +1909,32 @@ if (cfg.traces) {
 
     // App-handler fetch calls fire in the ROOT zone (no active span). Wrap window.fetch so
     // they fall back to _pageViewCtx and parent under page_view. A call inside an interaction
-    // keeps its context, so the request nests under the interaction that caused it. No _pageViewEnded check:
-    // OTel accepts children of ended spans. No getActiveSpan() check: it false-negatives
-    // during the load burst, when resource instrumentation holds an active span.
+    // keeps its context, so the request nests under the interaction that caused it.
+    // There is no _pageViewEnded check, because OTel accepts children of ended spans. There is
+    // no getActiveSpan() check, because it gives false negatives during the load burst, when
+    // resource instrumentation holds an active span.
     if (cfg.network_requests && typeof window !== 'undefined' && window.fetch) {
         const _instrFetch = window.fetch.bind(window);
         window.fetch = function(...args) {
             if (_pageViewCtx && !_inInteraction()) {
+                _checkTraceAge();
                 return context.with(_pageViewCtx, () => _instrFetch(...args));
             }
             return _instrFetch(...args);
         };
     }
 
-    // Symmetric to the window.fetch wrap: app-triggered XHR open() runs in the ROOT zone,
-    // so wrap it to run within _pageViewCtx and parent under page_view.
-    if (cfg.network_requests && typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
-        const _instrOpen = XMLHttpRequest.prototype.open;
-        XMLHttpRequest.prototype.open = function (...args) {
+    // Symmetric to the window.fetch wrap: app-triggered XHR send() runs in the ROOT zone,
+    // so wrap it to run within _pageViewCtx and parent under page_view. The XHR module
+    // starts its span in send().
+    if (cfg.network_requests && typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.send) {
+        const _instrSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.send = function (...args) {
             if (_pageViewCtx && !_inInteraction()) {
-                return context.with(_pageViewCtx, () => _instrOpen.apply(this, args));
+                _checkTraceAge();
+                return context.with(_pageViewCtx, () => _instrSend.apply(this, args));
             }
-            return _instrOpen.apply(this, args);
+            return _instrSend.apply(this, args);
         };
     }
 }
@@ -1641,7 +1942,7 @@ if (cfg.traces) {
 // Logger provider for the opentelemetry-browser event instrumentations. They emit in the
 // active context, which is the ROOT zone in most browser callbacks. The wrapper falls back
 // to _logCtx(), so each event correlates with page_view like the agent's own logs. It also
-// scrubs url.full like every other url.full. drop(record) true = the record is not emitted.
+// scrubs url.full like every other url.full. When drop(record) returns true, the record is dropped.
 function _eventLoggerProvider(drop) {
     return {
         getLogger(name, version, options) {
@@ -1670,7 +1971,7 @@ if (typeof window !== 'undefined' && window.__ogm && window.__ogm._internal) {
 }
 
 // The constructor only stores the config. The first enable() locks the wrapped logger
-// provider, so it is passed there. No logs signal = nothing to emit into.
+// provider, so it is passed there. With no logs signal, there is nothing to emit into.
 function _enableEventInstr(Instr, config = {}, drop) {
     if (!_loggerProvider) return;
     try {
@@ -1721,26 +2022,36 @@ if (cfg.cwv_metrics && cfg.cwv_mode === 'metrics' && cfg.metrics) {
         _flushMetrics();
     };
 
-    const buffer = (histogram, key) => (metric) => {
-        _cwv[key] = { histogram, value: metric.value, rating: metric.rating,
-                      navigationType: metric.navigationType };
+    // WebVitalsInstrumentation emits only log records. This logger provider turns each
+    // browser.web_vital record into a buffered histogram value, so the instrumentation
+    // works with no logs signal. The latest report per metric wins: for LCP that is the
+    // largest candidate, for INP and CLS the running worst value.
+    const _histogramFor = { lcp, inp, fcp, ttfb, cls };
+    const _cwvLoggerProvider = {
+        getLogger() {
+            return {
+                emit(record) {
+                    const a = record && record.attributes;
+                    const histogram = a && _histogramFor[a['browser.web_vital.name']];
+                    if (!histogram) return;
+                    _cwv[a['browser.web_vital.name']] = {
+                        histogram,
+                        value:          a['browser.web_vital.value'],
+                        rating:         a['browser.web_vital.rating'],
+                        navigationType: a['browser.web_vital.navigation_type'],
+                    };
+                },
+            };
+        },
     };
 
-    // FCP and TTFB fire once and are final. Buffer them onto the shared flush path (10s
-    // timer or pagehide). Key-based overwrite in buffer() dedups repeat fires (bfcache).
-    onFCP( buffer(fcp,  'fcp'));
-    onTTFB(buffer(ttfb, 'ttfb'));
-
-    // LCP: reportAllChanges:true so each candidate buffers at once. Without it web-vitals
-    // fires only on interaction or page hide, so the 10s early-flush finds it empty on idle
-    // sessions. Key-based overwrite keeps the latest (largest) candidate.
-    onLCP(buffer(lcp, 'lcp'), { reportAllChanges: true });
-
-    // INP and CLS: reportAllChanges:true so the buffer tracks each new worst value. Without
-    // it both fire only via onHidden, so a page that never hides before close (Selenium,
-    // quick exit) records nothing. Key-based overwrite keeps the running-worst value.
-    onINP(buffer(inp, 'inp'), { reportAllChanges: true });
-    onCLS(buffer(cls, 'cls'), { reportAllChanges: true });
+    // reportAllChanges: without it, LCP, INP and CLS report only on interaction or page
+    // hide. Then the 10s early flush finds nothing on an idle page, and a page that closes
+    // without a hide (Selenium, quick exit) records nothing. FCP and TTFB report once.
+    try {
+        const instr = new WebVitalsInstrumentation({ reportAllChanges: true });
+        instr.enable({ loggerProvider: _cwvLoggerProvider });
+    } catch (_) {}
 
     if (typeof window !== 'undefined') {
         // 10-second timer: catches FCP, TTFB, LCP, and any early INP and CLS updates.
@@ -1775,10 +2086,10 @@ if (cfg.load_timing === 'events') {
 // or XHR child), then page_view span, then SDK default.
 function _logCtx() {
     if (trace.getActiveSpan()) return context.active();
+    _checkTraceAge();
     return _pageViewCtx || context.active();
 }
 
-// error_mode controls destination: 'logs' (default), 'span', or 'dual'.
 if (cfg.errors && typeof window !== 'undefined') {
     const _sendLogs = cfg.error_mode !== 'span';
     const _sendSpan = cfg.error_mode !== 'logs';
@@ -1884,6 +2195,9 @@ if (cfg.console_banner && typeof console !== 'undefined' && console.log) {
     if (cfg.client_ip.enabled)               _overrides.push('client_ip:    on');
     if (cfg.agent_metrics.enabled)            _overrides.push('agent_metrics:on');
     if (cfg.spa_routes)                       _overrides.push('spa_routes:    on');
+    if (cfg.traces && !cfg.export_check.enabled) _overrides.push('export_check: off');
+    if (cfg.trace_max_age_ms !== 30 * 60 * 1000)
+                                              _overrides.push('trace_max_age: ' + (cfg.trace_max_age_ms ? (cfg.trace_max_age_ms / 1000) + 's' : 'off'));
     if (cfg.scrub_url_params.join(',') !== _DEFAULT_SCRUB_PARAMS.join(','))
                                               _overrides.push('scrub_params: custom');
 
@@ -1919,10 +2233,10 @@ if (cfg.console_banner && typeof console !== 'undefined' && console.log) {
 
 // Taps console.{debug,log,info,warn,error} and routes each call by error_mode, the
 // same destination switch the error capture uses: 'logs' emits an OTel log record,
-// 'span' adds a span event, 'dual' does both. Re-entry guard prevents loops.
-// Installed after banner.
-const _consoleToLogs = cfg.error_mode !== 'span';   // 'logs' or 'dual'
-const _consoleToSpan = cfg.error_mode !== 'logs';   // 'span' or 'dual'
+// 'span' adds a span event, 'dual' does both. A re-entry guard prevents loops.
+// It is installed after the banner, so the banner is not captured.
+const _consoleToLogs = cfg.error_mode !== 'span';
+const _consoleToSpan = cfg.error_mode !== 'logs';
 if (cfg.console_capture && typeof console !== 'undefined' &&
     ((_consoleToLogs && cfg.logs) || (_consoleToSpan && cfg.traces))) {
     const _consoleLogger = (_consoleToLogs && cfg.logs) ? logs.getLogger('observe-brum-console') : null;

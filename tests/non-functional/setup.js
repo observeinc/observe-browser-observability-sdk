@@ -1,10 +1,5 @@
-/**
- * Jest setup. Runs before all tests.
- */
-
-// jsdom does not supply TextEncoder or TextDecoder as globals, but the OTel
-// 2.x OTLP transformer needs them at startup. This file polyfills both from
-// Node's util module.
+// jsdom does not supply TextEncoder or TextDecoder as globals. The OTel 2.x
+// OTLP transformer needs them at startup, so we take both from Node's util module.
 const { TextEncoder, TextDecoder } = require('util');
 if (typeof global.TextEncoder === 'undefined') global.TextEncoder = TextEncoder;
 if (typeof global.TextDecoder === 'undefined') global.TextDecoder = TextDecoder;
@@ -28,7 +23,6 @@ global.localStorage = {
   clear: jest.fn(),
 };
 
-// This silences console output during tests, unless the DEBUG environment variable is set.
 if (!process.env.DEBUG) {
   global.console = {
     ...console,

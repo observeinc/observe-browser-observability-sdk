@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// sdk-constants.js holds the SDK identity and the build-stamped version.
-// brum.js imports this file, and esbuild inlines it at bundle time.
-// esbuild --define substitutes __BRUM_VERSION__. The typeof guard supplies a fallback value.
+// esbuild --define replaces __BRUM_VERSION__ and __OTEL_SEMCONV_VERSION__ at build time.
+// Without the esbuild build, the typeof checks prevent a ReferenceError.
 
 export const BRUM_SDK_NAME = 'observe-brum';
 
 export const BRUM_VERSION = (typeof __BRUM_VERSION__ !== 'undefined') ? __BRUM_VERSION__ : 'dev';
+
+// The installed @opentelemetry/semantic-conventions version (see build.sh). Without the
+// build there is no known version, so the resource gets no schema_url.
+export const OTEL_SCHEMA_URL = (typeof __OTEL_SEMCONV_VERSION__ !== 'undefined')
+    ? `https://opentelemetry.io/schemas/${__OTEL_SEMCONV_VERSION__}` : undefined;

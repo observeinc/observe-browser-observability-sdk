@@ -31,8 +31,8 @@
 #     dedicated metrics tier, gives the most reduction.
 #   - The batch processor keeps data in memory for up to 60 seconds. If the collector
 #     stops, that data is lost.
-#   - If a batch fills before the timeout (send_batch_size), it leaves early. Its window is
-#     then shorter than 60 seconds but carries a 60 second start time.
+#   - If a batch fills before the timeout (send_batch_size), it leaves early. Its data
+#     then covers less than 60 seconds, but its start time is still 60 seconds earlier.
 #   - groupbyattrs, metricstransform and transform are beta components.
 #
 # Browser configuration
@@ -64,7 +64,8 @@ processors:
     limit_percentage: 80
     spike_limit_percentage: 20
 
-  # Each pipeline gets its own copy of the data from the receiver.
+  # The receiver sends a copy of all data to each pipeline. These two filters split the
+  # metrics between metrics/cwv and metrics/other.
   filter/cwv_only:
     error_mode: ignore
     metrics:
@@ -108,8 +109,9 @@ processors:
 
   # aggregate_labels groups points by the attributes in label_set and adds the histograms
   # together. Only "sum" is valid for histograms.
-  # To reduce DPM more, remove "rating" from label_set. The rating comes from the value and
-  # fixed thresholds, so a query can compute it again from the histogram buckets.
+  # To send fewer data points per minute (DPM), remove "rating" from label_set. The rating
+  # comes from the value and fixed thresholds, so a query can compute it again from the
+  # histogram buckets.
   metricstransform/cwv_merge:
     transforms:
       - include: ^web\.vitals\.

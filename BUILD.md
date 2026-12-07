@@ -37,7 +37,7 @@ The bundle format is IIFE, a self-running function that needs no module loader.
 
 ## Version Stamping
 
-The build stamps a version string into the bundle at build time, through the `__BRUM_VERSION__` esbuild define. The bundle reads this value and emits it as a resource attribute. The script resolves the version in this order: the `VERSION` environment variable, the version field in `package.json`, then a fallback of `0.0.1`. In development builds, the script appends a UTC timestamp to the version, for example `0.1.0-20260101T120000Z`.
+The build stamps a version string into the bundle at build time, through the `__BRUM_VERSION__` esbuild define. The bundle reads this value and emits it as a resource attribute. The script resolves the version in this order: the `VERSION` environment variable, the version field in `package.json`, then a fallback of `0.0.1`. In development builds, the script appends a UTC timestamp to the version, for example `0.1.0-20260101T120000Z`. The build also reads the installed `@opentelemetry/semantic-conventions` version and stamps it into the OTLP `schema_url` of each resource, for example `https://opentelemetry.io/schemas/1.45.0`. If you update the package, for example with `npm run deps:otel`, the next build uses the new schema version.
 
 ## Build Output
 
@@ -49,7 +49,7 @@ The Release workflow in `.github/workflows/release.yml` publishes a GitHub relea
 
 To publish a release:
 
-1. Set the new version in `package.json` and push the change.
+1. Run `./tools/bump-version.sh` to set the new version, then commit and push the change. The script shows the current version and asks for the new version. To skip the question, give `patch`, `minor`, `major` or an exact version as the argument.
 2. In the GitHub repository, open Actions, then select Release.
 3. Select Run workflow, then select the branch to release from.
 4. If the release is not stable, select the pre-release option.

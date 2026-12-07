@@ -34,7 +34,7 @@ observe-browser-observability-sdk/
 │   │   ├── brum.test.js                # Unit tests (config, API)
 │   │   ├── bundle-integration.test.js  # Integration tests (compiled bundle)
 │   │   ├── agent-metrics.test.js       # Agent RED metrics (agent_metrics)
-│   │   ├── gzip-transport.test.js      # Gzip transport for OTLP exports (Node environment)
+│   │   ├── gzip-transport.test.js      # Export transport wrapper: gzip, export check, Retry-After (Node environment)
 │   │   ├── otel-browser-instrumentation.test.js  # cwv_mode, error_source, navigation_events, load_timing
 │   │   └── user-interactions.test.js   # User interaction spans (user_interactions)
 │   └── functional/

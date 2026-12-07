@@ -54,6 +54,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # Builds the bundle, then runs the Docker Compose suite in tests/functional.
+      # test.sh --functional builds the bundle itself, so this job has no build step.
       - name: Test
         run: ./test.sh --functional

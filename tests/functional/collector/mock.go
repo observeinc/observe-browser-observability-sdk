@@ -10,17 +10,13 @@ import (
 	"path/filepath"
 )
 
-// Server is a mock OTLP/HTTP collector. It also serves the functional test
-// fixture page and the built observe-brum.js bundle so the browser under
-// test can load everything from a single same-origin base URL, matching
-// how brum.js resolves `endpoint: ''` to `window.location.origin`.
+// Server is a mock OTLP/HTTP collector that also serves fixture.html and observe-brum.js.
+// One origin serves everything, because brum.js resolves `endpoint: ''` to `window.location.origin`.
 type Server struct {
 	Store      *Store
 	FixtureDir string // dir containing fixture.html
 	DistDir    string // dir containing observe-brum.js
-	// Debug logs the full request headers and pretty-printed OTLP JSON body
-	// (input) and the response sent back (output) for every export call.
-	// Enable via the DEBUG_DUMP env var. See integration_test.go.
+	// Debug logs the request and response of each export call. The DEBUG_DUMP env var enables it.
 	Debug bool
 }
 
@@ -88,9 +84,7 @@ func (s *Server) exportHandler(signal string, add func(RawPayload, map[string]st
 	}
 }
 
-// dumpExchange logs the full OTLP JSON input (request headers and body) and
-// output (response status and body) for one export call. Intended for
-// debugging a failing assertion, not for routine CI output.
+// dumpExchange logs the request and response of one export call, to debug a failed check.
 func (s *Server) dumpExchange(signal string, r *http.Request, headers map[string]string, payload RawPayload, status int, respBody []byte) {
 	pretty, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -103,8 +97,8 @@ func (s *Server) dumpExchange(signal string, r *http.Request, headers map[string
 	)
 }
 
-// MustExist panics with a helpful message if a required path is missing.
-// This is used at test startup so a missing `npm run build` fails fast and clearly.
+// MustExist stops the test run with the hint if path is missing.
+// This makes a missing `npm run build` fail early with a clear message.
 func MustExist(path, hint string) {
 	if _, err := os.Stat(path); err != nil {
 		log.Fatalf("functional test setup: %s not found (%s): %v", path, hint, err)

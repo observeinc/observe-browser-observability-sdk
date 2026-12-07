@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# encode-token.sh — Encode a raw bearer token into the OBV1 format that
-# Observe BRUM (observe-brum.js) decodes at runtime.
+# encode-token.sh encodes a raw bearer token into the OBV1 format.
+# Observe BRUM (observe-brum.js) decodes this format at runtime.
 #
 # Usage:
 #   ./tools/encode-token.sh <raw-token>
@@ -16,8 +16,9 @@ if [[ $# -gt 0 ]]; then
 else
     raw="$(cat)"
 fi
-raw="${raw#"${raw%%[![:space:]]*}"}"   # ltrim
-raw="${raw%"${raw##*[![:space:]]}"}"   # rtrim
+# Remove leading and trailing whitespace, for example the newline from echo.
+raw="${raw#"${raw%%[![:space:]]*}"}"
+raw="${raw%"${raw##*[![:space:]]}"}"
 
 if [[ -z "$raw" ]]; then
     echo "error: no token provided" >&2
