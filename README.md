@@ -444,6 +444,8 @@ The document-load spans are `documentLoad`, `documentFetch` and `resourceFetch`:
 - `documentLoad` covers the whole page load. Its kind is INTERNAL.
 - `documentFetch` (the HTML document) and `resourceFetch` (each static resource) record one HTTP request each. Their kind is CLIENT, which the agent sets, because the instrumentation starts every span as INTERNAL.
 - `documentFetch` and `resourceFetch` carry `server.address`, and `server.port` when the URL has a port.
+- `resourceFetch` also carries data from the browser's Resource Timing entry: `browser.resource_timing.initiator_type`, `.transfer_size`, `.encoded_body_size`, `.decoded_body_size` and `.delivery_type` (Chromium only), and `http.response.status_code` when the browser exposes it.
+- `browser.resource_timing.cache_hit` is `true` for a resource from the local browser cache and `false` for a resource from the network. A cached resource has a duration of 0 or close to 0. A cross-origin resource without a `Timing-Allow-Origin` response header reports no sizes, so the attribute is absent.
 - With `agent_metrics` on, RED metrics count `documentFetch` and `resourceFetch` as CLIENT calls, because CLIENT is in the default `span_kinds`.
 - The agent drops the duplicate `resourceFetch` span for a `fetch` or `xhr` call, because that call already has its own CLIENT span.
 

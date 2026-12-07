@@ -301,6 +301,47 @@ describe('load_timing', () => {
     expect(Number(attr(res, 'server.port'))).toBe(8443);
   });
 
+  test('spans: resourceFetch carries the sizes and whether it was a cache hit', async () => {
+    const nav = { ...NAV_ENTRY, fetchStart: 1, responseEnd: 30 };
+    const base = { initiatorType: 'script', fetchStart: 2, responseEnd: 12, encodedBodySize: 100 };
+    const entries = [
+      { ...base, name: 'http://localhost/net.js', transferSize: 400, decodedBodySize: 100, deliveryType: '', responseStatus: 200 },
+      { ...base, name: 'http://localhost/cached.js', transferSize: 0, decodedBodySize: 100, deliveryType: 'cache', responseStatus: 200 },
+      { ...base, name: 'https://cdn.example.com/opaque.js', transferSize: 0, decodedBodySize: 0, encodedBodySize: 0, deliveryType: '', responseStatus: 0 },
+    ];
+    const orig = global.performance.getEntriesByType;
+    global.performance.getEntriesByType = (type) => (type === 'navigation' ? [nav] : type === 'resource' ? entries : []);
+    try {
+      await boot({});
+    } finally {
+      global.performance.getEntriesByType = orig;
+    }
+    const attrsByUrl = {};
+    for (const p of exportsTo('traces')) {
+      for (const rs of p.resourceSpans || []) {
+        for (const ss of rs.scopeSpans || []) {
+          for (const sp of ss.spans || []) {
+            if (sp.name !== 'resourceFetch') continue;
+            const a = {};
+            for (const x of sp.attributes || []) a[x.key] = x.value.stringValue ?? x.value.intValue ?? x.value.boolValue;
+            attrsByUrl[a['url.full']] = a;
+          }
+        }
+      }
+    }
+    const net = attrsByUrl['http://localhost/net.js'];
+    expect(net['browser.resource_timing.cache_hit']).toBe(false);
+    expect(Number(net['browser.resource_timing.transfer_size'])).toBe(400);
+    expect(Number(net['http.response.status_code'])).toBe(200);
+    expect(net['browser.resource_timing.initiator_type']).toBe('script');
+    const cached = attrsByUrl['http://localhost/cached.js'];
+    expect(cached['browser.resource_timing.cache_hit']).toBe(true);
+    expect(cached['browser.resource_timing.delivery_type']).toBe('cache');
+    const opaque = attrsByUrl['https://cdn.example.com/opaque.js'];
+    expect(opaque['browser.resource_timing.cache_hit']).toBeUndefined();
+    expect(opaque['http.response.status_code']).toBeUndefined();
+  });
+
   test("'events': navigation and resource timing events, no documentLoad span", async () => {
     resourceEntries = [
       { name: 'http://localhost/app.js', initiatorType: 'script', duration: 10, fetchStart: 1, responseEnd: 11 },
