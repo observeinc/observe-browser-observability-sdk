@@ -1,13 +1,12 @@
 /**
- * Agent-side RED metrics (agent_metrics).
+ * Tests for agent-side RED metrics (agent_metrics).
  *
- * The bundle derives traces.span.metrics.{calls,duration} from spans as they end,
- * mirroring Observe's `spanmetrics` connector. These tests load the compiled bundle,
- * drive it to a terminal flush, and read the OTLP payloads back out of the fetch mock.
+ * When a span ends, the bundle makes traces.span.metrics.{calls,duration} from it.
+ * This copies the Observe `spanmetrics` connector. These tests load the compiled
+ * bundle, drive it to a final flush, and read the OTLP payloads from the fetch mock.
  *
- * This lives in its own file rather than in bundle-integration.test.js because the
- * environment has to be exact for an OTLP export to complete in jsdom. See the
- * beforeAll notes below.
+ * This file is separate from bundle-integration.test.js, because an OTLP export
+ * in jsdom completes only in an exact environment. See the beforeAll notes below.
  */
 
 const fs = require('fs');
@@ -18,10 +17,10 @@ if (!fs.existsSync(BUNDLE_PATH)) throw new Error('Bundle not found. Run ./build.
 const BUNDLE = fs.readFileSync(BUNDLE_PATH, 'utf8');
 
 beforeAll(() => {
-  // instrumentation-fetch refuses to patch fetch at all when PerformanceObserver is
-  // missing ("intended for web usage only"), so a stub is needed to exercise CLIENT
-  // spans. Its resource observer never fires here, which is fine: the bundle
-  // force-closes still-open spans on pagehide.
+  // Without PerformanceObserver, instrumentation-fetch does not patch fetch
+  // ("intended for web usage only"). The CLIENT span tests need this stub.
+  // Its resource observer never fires. This is not a problem, because the
+  // bundle closes all open spans on pagehide.
   if (typeof global.PerformanceObserver === 'undefined') {
     global.PerformanceObserver = class {
       constructor(cb) { this.callback = cb; }
@@ -32,25 +31,26 @@ beforeAll(() => {
     global.PerformanceObserver.supportedEntryTypes = ['resource', 'navigation', 'paint'];
   }
 
-  // Once fetch is patched, the instrumentation's first statement is
-  // `args[0] instanceof Request`. jsdom provides no global Request. Without
-  // this, every fetch, including each OTLP export, throws ReferenceError, and
-  // the transport swallows it as an export failure. Only the global must
-  // exist. The tests always pass a string URL, so the class is never
-  // constructed.
+  // The patched fetch first runs `args[0] instanceof Request`. jsdom has no
+  // global Request. Without one, each fetch, including each OTLP export, throws
+  // ReferenceError. The transport then hides the error as an export failure.
+  // Only the global must exist. The tests always pass a string URL, so nothing
+  // constructs the class.
   if (typeof global.Request === 'undefined') global.Request = class Request {};
 
   global.PerformanceResourceTiming = class PerformanceResourceTiming {};
+  // The web-vitals attribution build checks entries against this class.
+  global.PerformanceNavigationTiming = class PerformanceNavigationTiming {};
   Object.defineProperty(document, 'visibilityState', { writable: true, value: 'visible' });
 
-  // setup.js provides only now() and timeOrigin. web-vitals needs the entry lookups.
+  // setup.js supplies only now() and timeOrigin. web-vitals also needs the entry lookups.
   global.performance.getEntriesByType = () => [];
   global.performance.getEntriesByName = () => [];
 });
 
 let fetchMock;
 
-// The OTLP serialiser hands the transport a Uint8Array, not a string.
+// The OTLP serialiser gives the transport a Uint8Array, not a string.
 const bodyJson = (body) => {
   const text = typeof body === 'string' ? body : new TextDecoder().decode(body);
   return JSON.parse(text);
@@ -65,7 +65,6 @@ const attrsOf = (list) => {
   return out;
 };
 
-// Flattens every captured /v1/metrics export into one datapoint list.
 const exportedPoints = () => {
   const out = [];
   for (const call of fetchMock.mock.calls) {
@@ -111,7 +110,6 @@ const exportedSpans = () => {
   return out;
 };
 
-// Resource attribute sets of every captured export for one signal (traces, metrics, logs).
 const exportedResources = (signal) => {
   const key = { traces: 'resourceSpans', metrics: 'resourceMetrics', logs: 'resourceLogs' }[signal];
   const out = [];
@@ -128,15 +126,11 @@ const settle = async (ticks = 8) => {
   for (let i = 0; i < ticks; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
-/**
- * Loads the bundle with the given agent_metrics config, optionally makes an
- * outbound call, then fires pagehide so page_view ends and every provider flushes.
- */
 const boot = async ({ agentMetrics, config = {}, call, before } = {}) => {
   delete window.OBSERVE_BRUM;
   delete window.__ogm;
-  // Each eval re-registers the OTel global API. Clearing it keeps loads isolated so
-  // instruments are never created against a previous load's provider.
+  // Each eval registers the OTel global API again. We clear it, so that no load
+  // creates instruments on the provider of an earlier load.
   delete global[Symbol.for('opentelemetry.js.api.1')];
   jest.resetModules();
 
@@ -145,9 +139,9 @@ const boot = async ({ agentMetrics, config = {}, call, before } = {}) => {
       ok: true,
       status: 200,
       statusText: 'OK',
-      // A real Response always carries `url`: the final URL of the request.
+      // A real Response always has `url`, the final URL of the request.
       // instrumentation-fetch reads response.url in _addFinalSpanAttributes to set
-      // server.address, so the mock must supply it or the host resolves to the page.
+      // server.address. Without it, the host is the page host.
       url: typeof input === 'string' ? input : (input && input.url) || '',
       headers: { get: () => null },
       text: () => Promise.resolve(''),
@@ -162,7 +156,7 @@ const boot = async ({ agentMetrics, config = {}, call, before } = {}) => {
     traces: true,
     metrics: true,
     logs: false,
-    // Silence the other signals so the metrics payload holds RED metrics alone.
+    // These signals are off, so that the metrics payload holds only RED metrics.
     cwv_metrics: false,
     errors: false,
     console_capture: false,
@@ -180,8 +174,8 @@ const boot = async ({ agentMetrics, config = {}, call, before } = {}) => {
 
   if (before) { before(); await settle(2); }
 
-  // pagehide ends page_view, force-closes any still-open span (so the fetch span is
-  // metered), then flushes traces, logs and metrics.
+  // pagehide ends page_view and closes all open spans, so the fetch span gets metered.
+  // Then it flushes traces, logs and metrics.
   window.dispatchEvent(new Event('pagehide'));
   await settle();
 };
@@ -205,18 +199,16 @@ describe('agent_metrics is opt-in', () => {
   });
 
   test('existing web.vitals.* metrics still work alongside RED metrics', async () => {
-    // Proves the RED Views do not suppress the default aggregation of instruments
-    // they do not select. web-vitals needs a Navigation Timing entry to report TTFB,
-    // which jsdom does not supply, so stub one. The outbound call makes boot settle
-    // before pagehide, so onTTFB's deferred report buffers before the flush.
+    // This proves that the RED Views do not stop the default aggregation of other
+    // instruments. web-vitals needs a Navigation Timing entry to report TTFB.
+    // jsdom does not supply one, so we stub it. The outbound call makes boot wait
+    // before pagehide, so the delayed onTTFB report is buffered before the flush.
     const navEntry = { entryType: 'navigation', name: 'http://localhost/test.html', type: 'navigate', startTime: 0, responseStart: 5, activationStart: 0 };
     const origEntries = global.performance.getEntriesByType;
     global.performance.getEntriesByType = (type) => (type === 'navigation' ? [navEntry] : []);
     try {
       await boot({ agentMetrics: { enabled: true }, config: { cwv_metrics: true }, call: 'http://api.example.com/api/accounts' });
       expect(redPoints().length).toBeGreaterThan(0);
-      // The RED Views must not shadow web.vitals aggregation: a web.vitals.* point
-      // must still be exported alongside the RED streams.
       expect(exportedPoints().some((p) => p.name.startsWith('web.vitals.'))).toBe(true);
     } finally {
       global.performance.getEntriesByType = origEntries;
@@ -243,7 +235,7 @@ describe('emitted streams and instrument shape', () => {
 
     const dur = points.find((p) => p.name === 'traces.span.metrics.duration');
     expect(dur.unit).toBe('ms');
-    // Observe's collector sets histogram.exponential.max_size: 100.
+    // This matches the Observe collector, which sets histogram.exponential.max_size: 100.
     expect(dur.type).toBe('exponentialHistogram');
   });
 
@@ -257,7 +249,7 @@ describe('emitted streams and instrument shape', () => {
   });
 
   test('service identity travels on the resource, not on the datapoints', async () => {
-    // Matches resource_metrics_key_attributes: a small, stable resource identity.
+    // This matches resource_metrics_key_attributes, a small and stable resource identity.
     await boot({ agentMetrics: { enabled: true }, config: { service_version: '9.9.9' } });
     const p = redPoints()[0];
     expect(p.resourceAttrs['service.name']).toBe('test-app');
@@ -280,9 +272,9 @@ describe('emitted streams and instrument shape', () => {
 });
 
 describe('service.namespace on signals other than RED metrics', () => {
-  // RED metrics fall back to '' (see above). Every other signal sends the configured
-  // value as given, or no key at all. Bundles from earlier tests still wrap console and
-  // fetch, so each boot gets its own service.name and only its own resources are read.
+  // RED metrics use '' as the default (see above). All other signals send the
+  // configured value, or no key. Bundles from earlier tests still wrap console and
+  // fetch. Thus each boot gets its own service.name, and reads only its own resources.
   let svc = '';
   let bootCount = 0;
   const navEntry = { entryType: 'navigation', name: 'http://localhost/test.html', type: 'navigate', startTime: 0, responseStart: 5, activationStart: 0 };
@@ -349,13 +341,13 @@ describe('dimensions', () => {
       (p) => p.name === 'traces.span.metrics.calls' && p.attrs['span.kind'] === 'SPAN_KIND_SERVER'
     );
     expect(server).toBeDefined();
-    // "{method} {route}", never a full URL.
+    // The span name is "{method} {route}", never a full URL.
     expect(server.attrs['span.name']).toBe('GET /test.html');
   });
 
   test('status.code is never emitted - only the post-transform otel.* spelling', async () => {
-    // The collector reaches this shape with transform/fix_red_metrics_resource_attributes,
-    // which maps status.code and then deletes it. The bundle emits the end state directly.
+    // The collector gets this shape with transform/fix_red_metrics_resource_attributes.
+    // That transform maps status.code and then deletes it. The bundle emits the end result.
     await boot({ agentMetrics: { enabled: true } });
     for (const p of redPoints()) {
       expect(p.attrs['status.code']).toBeUndefined();
@@ -368,17 +360,16 @@ describe('dimensions', () => {
       (p) => p.name === 'traces.span.metrics.calls' && p.attrs['span.kind'] === 'SPAN_KIND_CLIENT'
     );
     expect(client).toBeDefined();
-    // Browser equivalent of promote_peer_to_service: the service-map edge target.
+    // This is the browser version of promote_peer_to_service, the target of the service-map edge.
     expect(typeof client.attrs['server.address']).toBe('string');
-    // transform/add_span_status_code, read off http.response.status_code.
+    // This copies transform/add_span_status_code, which reads http.response.status_code.
     expect(client.attrs['observe.status_code']).toBe(200);
   });
 
-  // _injectPerSignalAttrs (brum.js) no longer stamps the page url.* over a span
-  // that already carries its own url.full. instrumentation-fetch sets url.full to
-  // the request URL at span creation, so _fetchHook now derives server.address,
-  // url.template and the span name from the real call target. The CLIENT RED
-  // metric therefore reports the callee host, not the page host.
+  // _injectPerSignalAttrs (brum.js) does not write the page url.* over a span
+  // that already has its own url.full. instrumentation-fetch sets url.full to
+  // the request URL when it creates the span. Thus _fetchHook gets server.address,
+  // url.template and the span name from the real call target.
   test('server.address on a CLIENT metric is the call target, not the page host', async () => {
     await boot({ agentMetrics: { enabled: true }, call: 'http://api.example.com/api/accounts' });
     const client = redPoints().find(
@@ -420,8 +411,8 @@ describe('span-kind filtering', () => {
   });
 
   test('INTERNAL spans are excluded by default', async () => {
-    // documentLoad, resourceFetch, and user_interaction are INTERNAL and are not
-    // "requests", so counting them makes the rate meaningless.
+    // documentLoad and user_interaction are INTERNAL, not "requests".
+    // If we count them, the request rate has no meaning.
     await boot({ agentMetrics: { enabled: true }, call: 'http://api.example.com/api/accounts' });
     for (const p of redPoints()) {
       expect(p.attrs['span.kind']).not.toBe('SPAN_KIND_INTERNAL');
@@ -435,7 +426,7 @@ describe('span-kind filtering', () => {
   });
 
   test('max_span_duration_ms drops over-long spans (filter/drop_long_spans)', async () => {
-    // page_view is anchored to performance.timeOrigin, so it always outlives 1 ms.
+    // page_view starts at performance.timeOrigin, so it always lasts more than 1 ms.
     await boot({ agentMetrics: { enabled: true, max_span_duration_ms: 1 } });
     expect(redPoints()).toHaveLength(0);
   });
@@ -447,15 +438,15 @@ describe('call counting', () => {
     const server = redPoints().find(
       (p) => p.name === 'traces.span.metrics.calls' && p.attrs['span.kind'] === 'SPAN_KIND_SERVER'
     );
-    // asInt, not asDouble: the connector emits calls as an integer sum.
+    // The value is asInt, not asDouble, because the connector emits calls as an integer sum.
     expect(server.value).toBe(1);
   });
 
   test('scale_by_sample_rate weights the count by 1/rate', async () => {
-    // Sampling is parent-based on a ratio of the trace ID, so a given page_view is
-    // sampled or not at random. The metric processor's onEnd only fires for sampled
-    // spans, so re-boot until one is sampled. That guarantees the assertion runs and
-    // keeps the test off a coin flip. When it is sampled, its count must carry the
+    // Sampling is parent-based on a ratio of the trace ID, so each page_view is
+    // sampled at random. The onEnd of the metric processor fires only for sampled
+    // spans. Thus the test boots again until one page_view is sampled. This makes
+    // sure that the assertion runs every time. A sampled count must have the
     // 1/rate weight (Math.round(1 / 0.5) = 2).
     let calls = [];
     for (let attempt = 0; attempt < 30 && calls.length === 0; attempt++) {
@@ -473,8 +464,8 @@ describe('existing telemetry stays immutable', () => {
     const spans = exportedSpans();
     expect(spans.length).toBeGreaterThan(0);
 
-    // The collector produces this shape by rewriting spans with transform/*. The bundle
-    // derives it in memory instead, so no span gains any of these keys.
+    // The collector makes this shape when it rewrites spans with transform/*. The bundle
+    // makes it in memory, so no span gets any of these keys.
     const derived = ['span.name', 'span.kind', 'otel.status_code', 'otel.status_description', 'observe.status_code'];
     for (const span of spans) {
       const keys = (span.attributes || []).map((a) => a.key);
@@ -502,10 +493,10 @@ describe('existing telemetry stays immutable', () => {
 });
 
 describe('RED metric View mechanics', () => {
-  // Guards the trap _redViews() calls out: the SDK only falls back to an instrument's
-  // default aggregation when no view matches it, so registering just the .summary
-  // views silently suppresses the full-cardinality stream. Validated against the
-  // real SDK, mirroring the shape _redViews() builds.
+  // This guards the trap that _redViews() describes. The SDK uses the default
+  // aggregation of an instrument only when no view matches it. If we register
+  // only the .summary views, the full-cardinality stream stops with no error.
+  // These tests use the real SDK, with the same view shape that _redViews() builds.
   const {
     MeterProvider, InMemoryMetricExporter, PeriodicExportingMetricReader,
     AggregationType, AggregationTemporality, createAllowListAttributesProcessor,

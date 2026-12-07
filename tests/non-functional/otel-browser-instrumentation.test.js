@@ -1,10 +1,10 @@
 /**
- * opentelemetry-browser event instrumentations behind their options:
- * cwv_mode, error_source, navigation_events and load_timing.
+ * Tests for the opentelemetry-browser event instrumentations behind these
+ * options: cwv_mode, error_source, navigation_events and load_timing.
  *
- * Each test loads the compiled bundle, drives the page, fires pagehide so every
- * provider flushes, and reads the OTLP payloads back out of the fetch mock. The
- * environment setup follows agent-metrics.test.js.
+ * Each test loads the compiled bundle and drives the page. It then fires
+ * pagehide, so that every provider flushes, and reads the OTLP payloads from
+ * the fetch mock. The environment setup is the same as in agent-metrics.test.js.
  */
 
 const fs = require('fs');
@@ -14,10 +14,10 @@ const BUNDLE_PATH = path.join(__dirname, '../../dist/observe-brum.js');
 if (!fs.existsSync(BUNDLE_PATH)) throw new Error('Bundle not found. Run ./build.sh first.');
 const BUNDLE = fs.readFileSync(BUNDLE_PATH, 'utf8');
 
-// Resource entries the PerformanceObserver stub delivers on observe({ type: 'resource' }).
+// The PerformanceObserver stub delivers these entries on observe({ type: 'resource' }).
 let resourceEntries = [];
 
-// web-vitals reports TTFB from this entry. loadEventEnd > 0 lets navigation timing emit.
+// web-vitals reports TTFB from this entry. Navigation timing emits only when loadEventEnd > 0.
 const NAV_ENTRY = {
   entryType: 'navigation', name: 'http://localhost/test.html?token=secret', type: 'navigate',
   startTime: 0, duration: 120, responseStart: 5, activationStart: 0,
@@ -49,8 +49,8 @@ beforeAll(() => {
 let fetchMock;
 
 afterEach(() => {
-  // Event instrumentations hold window listeners and history patches. Disable them so
-  // the next load starts clean.
+  // Event instrumentations keep window listeners and history patches.
+  // We disable them, so that the next load starts clean.
   try { window.__ogm._internal.unregisterInstrumentations(); } catch (_) {}
   resourceEntries = [];
 });
@@ -119,7 +119,6 @@ const settle = async (ticks = 8) => {
 
 let pageViewTraceId;
 
-// Loads the bundle, runs drive(), then fires pagehide so every provider flushes.
 const boot = async (config = {}, drive) => {
   delete window.OBSERVE_BRUM;
   delete window.__ogm;
@@ -165,13 +164,31 @@ describe('cwv_mode', () => {
     expect(window.__ogm._internal.eventInstrumentations).toHaveLength(0);
   });
 
+  test('metrics: each web.vitals.* point carries the value, page, rating and navigation_type', async () => {
+    await boot({ cwv_metrics: true });
+    let ttfb;
+    for (const p of exportsTo('metrics')) {
+      for (const rm of p.resourceMetrics || []) {
+        for (const sm of rm.scopeMetrics || []) {
+          for (const m of sm.metrics || []) if (m.name === 'web.vitals.ttfb') ttfb = m;
+        }
+      }
+    }
+    expect(ttfb.unit).toBe('ms');
+    const point = ttfb.histogram.dataPoints[0];
+    const attrs = Object.fromEntries(point.attributes.map((a) => [a.key, a.value.stringValue]));
+    // TTFB is responseStart minus activationStart in NAV_ENTRY.
+    expect(point.sum).toBe(5);
+    expect(attrs).toEqual({ page: '/test.html', rating: 'good', navigation_type: 'navigate' });
+  });
+
   test("'events': browser.web_vital log events, no web.vitals.* metrics", async () => {
     await boot({ cwv_metrics: true, cwv_mode: 'events' });
     const ttfb = events('browser.web_vital').find((e) => e.attrs['browser.web_vital.name'] === 'ttfb');
     expect(ttfb).toBeDefined();
     expect(ttfb.attrs['browser.web_vital.value']).toBe(5);
     expect(ttfb.attrs['browser.web_vital.rating']).toBe('good');
-    // Agent identity and page_view correlation apply to the instrumentation's events too.
+    // The events from the instrumentation also get the agent identity and the page_view trace.
     expect(ttfb.attrs['session.id']).toBeTruthy();
     expect(ttfb.traceId).toBe(pageViewTraceId);
     expect(metricNames().filter((n) => n.startsWith('web.vitals.'))).toHaveLength(0);
@@ -194,8 +211,8 @@ describe('error_source', () => {
     window.dispatchEvent(new ErrorEvent('error', { error: new Error('boom'), message: 'boom' }));
   };
 
-  // The agent's own error listeners stay on window after a load, so the agent test runs
-  // last. The ErrorsInstrumentation listeners go away in afterEach.
+  // The error listeners of the agent stay on window after a load, so the agent test
+  // runs last. afterEach removes the ErrorsInstrumentation listeners.
 
   test("'otel': one 'exception' event from the instrumentation, none from the agent", async () => {
     await boot({ errors: true, error_source: 'otel' }, throwError);
@@ -250,6 +267,38 @@ describe('load_timing', () => {
     await boot({});
     expect(events('browser.navigation_timing')).toHaveLength(0);
     expect(events('browser.resource_timing')).toHaveLength(0);
+  });
+
+  test('spans: documentFetch and resourceFetch are CLIENT spans, documentLoad stays INTERNAL', async () => {
+    // document-load needs fetchStart on the navigation entry, and reads resources from
+    // getEntriesByType('resource'), not from the PerformanceObserver.
+    const nav = { ...NAV_ENTRY, fetchStart: 1, responseEnd: 30 };
+    const script = { name: 'https://cdn.example.com:8443/app.js', initiatorType: 'script', fetchStart: 2, responseEnd: 12 };
+    const orig = global.performance.getEntriesByType;
+    global.performance.getEntriesByType = (type) => (type === 'navigation' ? [nav] : type === 'resource' ? [script] : []);
+    try {
+      await boot({});
+    } finally {
+      global.performance.getEntriesByType = orig;
+    }
+    const all = [];
+    for (const p of exportsTo('traces')) {
+      for (const rs of p.resourceSpans || []) {
+        for (const ss of rs.scopeSpans || []) all.push(...(ss.spans || []));
+      }
+    }
+    const byName = (n) => all.find((sp) => sp.name === n);
+    const attr = (sp, k) => {
+      const a = (sp.attributes || []).find((x) => x.key === k);
+      return a && (a.value.stringValue ?? a.value.intValue);
+    };
+    expect(byName('documentLoad').kind).toBe(1); // SPAN_KIND_INTERNAL
+    expect(byName('documentFetch').kind).toBe(3); // SPAN_KIND_CLIENT
+    expect(attr(byName('documentFetch'), 'server.address')).toBe('localhost');
+    const res = byName('resourceFetch');
+    expect(res.kind).toBe(3);
+    expect(attr(res, 'server.address')).toBe('cdn.example.com');
+    expect(Number(attr(res, 'server.port'))).toBe(8443);
   });
 
   test("'events': navigation and resource timing events, no documentLoad span", async () => {
