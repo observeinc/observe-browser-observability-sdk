@@ -3,6 +3,9 @@
 # Run it from the Actions tab (Release > Run workflow). The release tag is
 # v<version> from package.json, and the only asset is dist/observe-brum.js.
 # The run fails if the tag already exists, so bump the version first.
+#
+# The release notes list each merged pull request, and the commits of that
+# pull request below it.
 name: Release
 
 on:
@@ -14,8 +17,10 @@ on:
         default: false
 
 # gh release create needs write access to make the tag and the release.
+# The release notes step needs read access to the pull request commits.
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: release
@@ -64,6 +69,33 @@ jobs:
       - name: Functional tests
         run: ./test.sh --functional
 
+      # GitHub generates the notes with one line for each pull request. This step
+      # adds the commits of each pull request below its line, as a nested list.
+      - name: Write release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          NOTES="$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            --jq .body)"
+
+          PR_LINE='^\* .*/pull/([0-9]+)$'
+          OUT="$RUNNER_TEMP/release-notes.md"
+          : > "$OUT"
+          while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$OUT"
+            if [[ "$line" =~ $PR_LINE ]]; then
+              gh api "repos/$GITHUB_REPOSITORY/pulls/${BASH_REMATCH[1]}/commits" \
+                --paginate \
+                --jq '.[] | "  * [\(.commit.message | split("\n")[0])](\(.html_url))"' \
+                >> "$OUT"
+            fi
+          done <<< "$NOTES"
+
+          cat "$OUT"
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,5 +107,5 @@ jobs:
           gh release create "$TAG" dist/observe-brum.js \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --generate-notes \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             "${FLAGS[@]}"
