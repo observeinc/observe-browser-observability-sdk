@@ -165,6 +165,22 @@ const cfg = {
         return { traces: '', metrics: '', logs: '' };
     })(),
 
+    // Destinations per signal. A signal with a non-empty list sends to each entry in the
+    // list and not to the default destination. A signal with no list uses the default
+    // (endpoint, bearer_token, observe_target[signal]). Each entry field is optional: an
+    // absent or empty field takes the default value, so {} is the default destination.
+    // Example: logs and metrics to Iceberg with their own tokens, traces to the default.
+    // destinations: { logs: [{ endpoint, token, package }], metrics: [...], traces: [...] }
+    destinations: (() => {
+        const d = _c.destinations;
+        const str = (v) => (typeof v === 'string' ? v : '');
+        const norm = (list) => (Array.isArray(list) ? list : [])
+            .filter(e => e && typeof e === 'object')
+            .map(e => ({ endpoint: str(e.endpoint), token: str(e.token), package: str(e.package) }));
+        const src = (d && typeof d === 'object') ? d : {};
+        return { traces: norm(src.traces), metrics: norm(src.metrics), logs: norm(src.logs) };
+    })(),
+
     service_name:      _c.service_name    || 'observe-brum-app',
     environment:       _c.environment     || 'production',
     service_version:   _c.service_version || '',
@@ -334,9 +350,6 @@ if (cfg.trace_mode !== 'unified') cfg.user_interactions.trace = 'separate';
 
 // Empty endpoint = same-origin (collector or auth-injecting proxy). Else the config wins.
 const baseUrl = cfg.endpoint || (typeof window !== 'undefined' && window.location ? window.location.origin : '');
-const TRACE_URL   = `${baseUrl}/v1/traces`;
-const METRICS_URL = `${baseUrl}/v1/metrics`;
-const LOGS_URL    = `${baseUrl}/v1/logs`;
 
 // Bearer token, when set, becomes the Authorization header. observe_target[signal]
 // becomes x-observe-target-package for per-signal routing. Both are non-safelisted,
@@ -347,6 +360,17 @@ function exportHeaders(signal) {
     if (_decodedToken)            h['Authorization']            = `Bearer ${_decodedToken}`;
     const target = cfg.observe_target[signal];
     if (target)                   h['x-observe-target-package'] = target;
+    return h;
+}
+
+// Headers for one destinations[signal] entry. An empty token or package takes the
+// default (bearer_token, observe_target[signal]).
+function _destHeaders(entry, signal) {
+    const h = {};
+    const tok = (entry.token && decodeBrumToken(entry.token)) || _decodedToken;
+    const pkg = entry.package || cfg.observe_target[signal];
+    if (tok) h['Authorization']            = `Bearer ${tok}`;
+    if (pkg) h['x-observe-target-package'] = pkg;
     return h;
 }
 
@@ -491,6 +515,55 @@ function _mkOtlpExporter(ExporterClass, url, signal, extraConfig = {}) {
     const exp = new ExporterClass({ url, headers: exportHeaders(signal), ...extraConfig });
     _wrapExportTransport(exp);
     return exp;
+}
+
+// Fans one export out to every exporter. Each inner exporter has its own retry layer, so
+// a failed destination retries alone and the others do not get the batch twice. The
+// callback fires once, after the last inner export returns. A failure wins over a success.
+class _FanoutExporter {
+    constructor(exporters) { this._exporters = exporters; }
+    export(items, resultCallback) {
+        let pending = this._exporters.length;
+        let worst   = null;
+        this._exporters.forEach((exp) => exp.export(items, (res) => {
+            if (res.code !== ExportResultCode.SUCCESS) worst = res;
+            pending -= 1;
+            if (pending === 0) resultCallback(worst || { code: ExportResultCode.SUCCESS });
+        }));
+    }
+    shutdown()   { return Promise.all(this._exporters.map(e => e.shutdown())); }
+    forceFlush() { return Promise.all(this._exporters.map(e => e.forceFlush ? e.forceFlush() : Promise.resolve())); }
+    // Proxy temporality and aggregation from the first inner exporter (see RetryingExporter).
+    // All inner exporters of one signal have the same configuration, so the first is enough.
+    selectAggregationTemporality(t) {
+        const e = this._exporters[0];
+        return e.selectAggregationTemporality ? e.selectAggregationTemporality(t) : undefined;
+    }
+    selectAggregation(t) {
+        const e = this._exporters[0];
+        return e.selectAggregation ? e.selectAggregation(t) : undefined;
+    }
+}
+
+// Builds the exporter chain for one signal, with retry. With no destinations[signal]
+// list, this is the default OTLP exporter. With a list, it is one exporter per entry,
+// fanned out when the list has more than one entry. An entry URL is its endpoint (or
+// the default endpoint) with the signal path appended.
+function _mkSignalExporter(ExporterClass, signal, extraConfig = {}) {
+    const dests = cfg.destinations[signal];
+    if (!dests.length) {
+        return withRetry(_mkOtlpExporter(ExporterClass, `${baseUrl}/v1/${signal}`, signal, extraConfig), signal);
+    }
+    const chain = dests.map((entry) => {
+        const exp = new ExporterClass({
+            url: `${entry.endpoint || baseUrl}/v1/${signal}`,
+            headers: _destHeaders(entry, signal),
+            ...extraConfig,
+        });
+        _wrapExportTransport(exp);
+        return withRetry(exp, signal);
+    });
+    return chain.length > 1 ? new _FanoutExporter(chain) : chain[0];
 }
 
 // Trace export gate (export_check). 'open' or 'closed'. The first export outcome of a
@@ -1252,7 +1325,7 @@ function _redViews() {
 }
 
 const _mkMetricReader = () => new PeriodicExportingMetricReader({
-    exporter: withRetry(_mkOtlpExporter(OTLPMetricExporter, METRICS_URL, 'metrics', { temporalityPreference: 0 /* DELTA */ }), 'metrics'),
+    exporter: _mkSignalExporter(OTLPMetricExporter, 'metrics', { temporalityPreference: 0 /* DELTA */ }),
     exportIntervalMillis: 30000,
 });
 
@@ -1412,7 +1485,7 @@ if (cfg.traces) {
             _spanMetricsProcessor,
             // sdk-trace 3.x takes a single options object, so the exporter is a named field.
             _dropFilterProcessor(new BatchSpanProcessor({
-                exporter: _gatedExporter(withRetry(_mkOtlpExporter(OTLPTraceExporter, TRACE_URL, 'traces'), 'traces')),
+                exporter: _gatedExporter(_mkSignalExporter(OTLPTraceExporter, 'traces')),
                 scheduledDelayMillis: 1000, maxExportBatchSize: 64, maxQueueSize: 2048, exportTimeoutMillis: 30000,
             })),
         ],
@@ -1438,7 +1511,7 @@ if (cfg.logs) {
             _identityLogRecordProcessor,
             // sdk-logs takes a single options object, so the exporter is a named field.
             new BatchLogRecordProcessor({
-                exporter: withRetry(_mkOtlpExporter(OTLPLogExporter, LOGS_URL, 'logs'), 'logs'),
+                exporter: _mkSignalExporter(OTLPLogExporter, 'logs'),
                 // The default 5s delay holds a single console.log for 5s. Use 1s, with a batch size ceiling.
                 scheduledDelayMillis: 1000,
                 maxExportBatchSize:   64,
@@ -2211,6 +2284,11 @@ if (cfg.console_banner && typeof console !== 'undefined' && console.log) {
         'L Package     ' + (cfg.observe_target.logs    || '<none>'),
         'T Package     ' + (cfg.observe_target.traces  || '<none>'),
         'M Package     ' + (cfg.observe_target.metrics || '<none>'),
+        // Destinations per signal (destinations option). Only counts, not values: the
+        // banner must not print a token or an internal URL.
+        ...(['logs', 'traces', 'metrics']
+            .filter(s => cfg.destinations[s].length)
+            .map(s => `${s[0].toUpperCase()} Dest        ${cfg.destinations[s].length} (replaces default)`)),
         '',
         'session.id    ' + _currentSessionId(),
         'page_view.id  ' + _pageViewId,

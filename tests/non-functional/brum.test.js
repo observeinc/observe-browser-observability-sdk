@@ -70,6 +70,28 @@ describe('BRUM Configuration', () => {
     expect(window.OBSERVE_BRUM.observe_target.logs).toBe('logs-package');
   });
 
+  test('configuration accepts destinations per signal', () => {
+    window.OBSERVE_BRUM = {
+      destinations: {
+        logs: [
+          { endpoint: 'https://iceberg.example.com/v2/otel', token: 'OBV1:logs-token', package: 'Iceberg/Logs' },
+        ],
+        metrics: [
+          { token: 'OBV1:metrics-token', package: 'Iceberg/Metrics' },
+          { endpoint: 'https://mirror.example.com' },
+        ],
+        traces: [],
+      },
+    };
+
+    expect(window.OBSERVE_BRUM.destinations.logs).toHaveLength(1);
+    expect(window.OBSERVE_BRUM.destinations.logs[0].package).toBe('Iceberg/Logs');
+    expect(window.OBSERVE_BRUM.destinations.metrics).toHaveLength(2);
+    // Every field is optional on an entry.
+    expect(window.OBSERVE_BRUM.destinations.metrics[1].endpoint).toBe('https://mirror.example.com');
+    expect(window.OBSERVE_BRUM.destinations.traces).toEqual([]);
+  });
+
   test('configuration accepts custom normalize_path function', () => {
     const normalizeFn = (path) => path.replace(/\/\d+/g, '/:id');
     

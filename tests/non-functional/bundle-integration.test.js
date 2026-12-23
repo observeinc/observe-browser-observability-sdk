@@ -652,3 +652,128 @@ describe('Console capture routing by error_mode', () => {
     expect(matched).toBeDefined();
   });
 });
+
+describe('Destinations per signal', () => {
+  // A non-empty destinations[signal] list replaces the default destination of that
+  // signal. An absent or empty entry field takes the default value.
+  let fetchMock;
+  let originalConsole;
+
+  const settle = async (ticks = 8) => {
+    for (let i = 0; i < ticks; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+
+  const headerObj = (h) => {
+    if (!h) return {};
+    if (typeof h.forEach === 'function' && !(h instanceof Object && h.constructor === Object)) {
+      const out = {};
+      h.forEach((v, k) => { out[k.toLowerCase()] = v; });
+      return out;
+    }
+    const out = {};
+    for (const k of Object.keys(h)) out[k.toLowerCase()] = h[k];
+    return out;
+  };
+
+  // One entry per request: { url, auth, pkg }.
+  const requests = (suffix) => fetchMock.mock.calls
+    .filter((c) => String(c[0]).endsWith(suffix))
+    .map((c) => {
+      const h = headerObj(c[1] && c[1].headers);
+      return { url: String(c[0]), auth: h.authorization, pkg: h['x-observe-target-package'] };
+    });
+
+  const unique = (list) => [...new Map(list.map((r) => [JSON.stringify(r), r])).values()];
+
+  beforeAll(() => { originalConsole = global.console; });
+  afterAll(() => { global.console = originalConsole; });
+
+  const boot = (extra) => {
+    global.console = {
+      ...originalConsole,
+      debug: jest.fn(), log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(),
+    };
+    delete window.OBSERVE_BRUM;
+    delete window.__ogm;
+    delete global[Symbol.for('opentelemetry.js.api.1')];
+    document.querySelectorAll('meta[name="traceparent"]').forEach((m) => m.remove());
+    jest.resetModules();
+
+    fetchMock = jest.fn((input) =>
+      Promise.resolve({
+        ok: true, status: 200, statusText: 'OK',
+        url: typeof input === 'string' ? input : (input && input.url) || '',
+        headers: { get: () => null },
+        text: () => Promise.resolve(''),
+        clone() { return this; },
+      })
+    );
+    global.fetch = fetchMock;
+    try { navigator.sendBeacon = jest.fn(() => true); } catch (_) { /* read-only in some environments */ }
+
+    window.OBSERVE_BRUM = {
+      endpoint: 'http://default.example.com',
+      bearer_token: 'default-token',
+      observe_target: 'Default/Package',
+      service_name: 'test-app',
+      traces: true, metrics: false, logs: true,
+      cwv_metrics: false, errors: false, network_requests: false,
+      compress: false,
+      console_capture: true,
+      error_mode: 'dual',
+      ...extra,
+    };
+    const fs = require('fs');
+    const path = require('path');
+    const bundlePath = path.join(__dirname, '../../dist/observe-brum.js');
+    if (!fs.existsSync(bundlePath)) throw new Error('Bundle not found. Run ./build.sh first.');
+    // eslint-disable-next-line no-eval
+    eval(fs.readFileSync(bundlePath, 'utf8'));
+  };
+
+  const flush = async () => {
+    console.warn('probe-destinations');
+    window.dispatchEvent(new Event('pagehide'));
+    await settle();
+  };
+
+  test('with no destinations, each signal uses the default destination', async () => {
+    boot({});
+    await flush();
+    expect(unique(requests('/v1/logs'))).toEqual([
+      { url: 'http://default.example.com/v1/logs', auth: 'Bearer default-token', pkg: 'Default/Package' },
+    ]);
+  });
+
+  test('a logs list replaces the default for logs, and traces keep the default', async () => {
+    boot({
+      destinations: {
+        logs: [{ endpoint: 'http://iceberg.example.com', token: 'logs-token', package: 'Iceberg/Logs' }],
+      },
+    });
+    await flush();
+    expect(unique(requests('/v1/logs'))).toEqual([
+      { url: 'http://iceberg.example.com/v1/logs', auth: 'Bearer logs-token', pkg: 'Iceberg/Logs' },
+    ]);
+    const traces = unique(requests('/v1/traces'));
+    expect(traces.length).toBeGreaterThan(0);
+    expect(traces).toEqual([
+      { url: 'http://default.example.com/v1/traces', auth: 'Bearer default-token', pkg: 'Default/Package' },
+    ]);
+  });
+
+  test('a list with more entries sends to each, and an empty entry is the default', async () => {
+    boot({
+      destinations: {
+        logs: [{}, { token: 'second-token' }],
+      },
+    });
+    await flush();
+    const logs = unique(requests('/v1/logs'));
+    expect(logs).toHaveLength(2);
+    expect(logs).toEqual(expect.arrayContaining([
+      { url: 'http://default.example.com/v1/logs', auth: 'Bearer default-token', pkg: 'Default/Package' },
+      { url: 'http://default.example.com/v1/logs', auth: 'Bearer second-token', pkg: 'Default/Package' },
+    ]));
+  });
+});
