@@ -146,7 +146,7 @@ Each destination has its own retry. If one destination fails, the agent retries 
 |---|---|---|---|
 | `trace_mode` | string | `'unified'` | One of `'unified'`, `'split'` or `'stock'`. See [Trace modes](#trace-modes). |
 | `trace_sample_rate` | number | `1.0` | Sampling rate from 0.0 to 1.0. |
-| `export_check` | boolean or object | `true` | Turn tracing off for the session if exports fail fast. See [Export check](#export-check). |
+| `export_check` | boolean or object | `true` | If exports fail fast, turn tracing off for the session. See [Export check](#export-check). |
 | `export_check.fast_fail_ms` | number | `1000` | A network error that comes back sooner than this time, in milliseconds, counts as a blocked endpoint. The agent clamps the value from `1` to `10000`. |
 | `trace_max_age_ms` | number | `1800000` | Maximum life of one trace ID in milliseconds. The default is 30 minutes. The agent clamps the value to 1 minute (`60000`) at the lowest and 24 hours (`86400000`) at the highest. `0` turns the cap off. See [Trace age cap](#trace-age-cap). |
 
@@ -362,7 +362,7 @@ window.OBSERVE_BRUM = {
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `scrub_url_params` | string[] | `['token', 'session', 'password', 'access_token', 'refresh_token', 'sig', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token', 'X-Goog-Signature']` | Query parameters to redact. |
-| `compress` | boolean | `true` | Gzip OTLP payloads. The agent sends every export with `fetch`, also when this value is `false`. |
+| `compress` | boolean | `true` | Gzip OTLP payloads. If this value is `false`, the agent still sends every export with `fetch`. |
 
 ### Agent RED metrics
 
@@ -490,8 +490,8 @@ The document-load spans are `documentLoad`, `documentFetch` and `resourceFetch`:
 - The OTel document-load instrumentation emits these spans for the page load and its static resources.
 - `documentLoad` covers the whole page load. Its kind is INTERNAL.
 - `documentFetch` (the HTML document) and `resourceFetch` (each static resource) record one HTTP request each. Their kind is CLIENT, which the agent sets, because the instrumentation starts every span as INTERNAL.
-- `documentFetch` and `resourceFetch` carry `server.address`, and `server.port` when the URL has a port.
-- `resourceFetch` also carries data from the browser's Resource Timing entry: `browser.resource_timing.initiator_type`, `.transfer_size`, `.encoded_body_size`, `.decoded_body_size` and `.delivery_type` (Chromium only), and `http.response.status_code` when the browser exposes it.
+- `documentFetch` and `resourceFetch` carry `server.address`. If the URL has a port, they also carry `server.port`.
+- `resourceFetch` also carries data from the browser's Resource Timing entry: `browser.resource_timing.initiator_type`, `.transfer_size`, `.encoded_body_size`, `.decoded_body_size` and `.delivery_type` (Chromium only). If the browser exposes the status code, `resourceFetch` also carries `http.response.status_code`.
 - `browser.resource_timing.cache_hit` is `true` for a resource from the local browser cache and `false` for a resource from the network. A cached resource has a duration of 0 or close to 0. A cross-origin resource without a `Timing-Allow-Origin` response header reports no sizes, so the attribute is absent.
 - With `agent_metrics` on, RED metrics count `documentFetch` and `resourceFetch` as CLIENT calls, because CLIENT is in the default `span_kinds`.
 - The agent drops the duplicate `resourceFetch` span for a `fetch` or `xhr` call, because that call already has its own CLIENT span.
