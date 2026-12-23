@@ -83,6 +83,53 @@ Set every option on `window.OBSERVE_BRUM` before you load the script. No option 
 | `endpoint` | string | `''` | OTLP collector URL. An empty value means same-origin. |
 | `bearer_token` | string | `''` | Encoded token (`OBV1:...`) for authentication. |
 | `observe_target` | string or object | `{}` | Per-signal datastream routing header (`x-observe-target-package`). A string applies to all signals. |
+| `destinations` | object | `{}` | Destinations per signal. The keys are `traces`, `metrics`, and `logs`. Each key holds an array of `{ endpoint, token, package }` entries. See [Multiple destinations](#multiple-destinations). |
+
+#### Multiple destinations
+
+Use `destinations` to send a signal with a different token, to a different endpoint, or to more than one place. A signal with a list sends to each entry in the list. That signal does not go to the default destination. A signal with no list uses the default destination (`endpoint`, `bearer_token`, and `observe_target`).
+
+Each entry has three optional fields. An absent or empty field takes the default value.
+
+- `endpoint`: the OTLP collector URL. The agent appends the signal path (`/v1/traces`, `/v1/metrics`, or `/v1/logs`). The default is `endpoint`.
+- `token`: the bearer token. The `OBV1:` encoding works here too. The default is `bearer_token`.
+- `package`: the `x-observe-target-package` routing header. The default is the `observe_target` value of the signal.
+
+Entries can use the same endpoint or different endpoints. Each entry can also have its own token and package. An empty entry `{}` is the default destination. To send a signal to the default destination and to another place, put `{}` and the other entry in the list.
+
+In this example, logs and metrics go to Iceberg with their own tokens. Traces go to the default destination.
+
+```html
+<script>
+  window.OBSERVE_BRUM = {
+    endpoint: 'https://your-cust-id.collect.observeinc.com/v2/otel',
+    bearer_token: 'OBV1:default-token',
+
+    // Traces have no list, so they use the default destination.
+    destinations: {
+      logs: [
+        { token: 'OBV1:iceberg-logs-token', package: 'Iceberg/Logs' },
+      ],
+      metrics: [
+        { token: 'OBV1:iceberg-metrics-token', package: 'Iceberg/Metrics' },
+      ],
+    },
+  };
+</script>
+```
+
+In this example, traces go to the default destination and to a second endpoint:
+
+```js
+destinations: {
+  traces: [
+    {},
+    { endpoint: 'https://other.example.com/v2/otel', token: 'OBV1:other-token' },
+  ],
+},
+```
+
+Each destination has its own retry. If one destination fails, the agent retries only that destination. The other destinations do not receive the batch again.
 
 ### Identity
 
